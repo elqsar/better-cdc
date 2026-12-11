@@ -164,3 +164,115 @@ func TestKeyOnlyBeforeDoesNotInventNulls(t *testing.T) {
 		t.Fatal("missing unavailable column metadata")
 	}
 }
+
+func TestUnrepresentableNumericAndTemporalValuesFailJSONMarshal(t *testing.T) {
+	p := NewPGOutputParser(PGOutputConfig{})
+	for _, tc := range []struct {
+		name  string
+		oid   uint32
+		value string
+	}{
+		{"numeric infinity", pgtype.NumericOID, "Infinity"},
+		{"numeric neg infinity", pgtype.NumericOID, "-Infinity"},
+		{"numeric nan", pgtype.NumericOID, "NaN"},
+		{"date infinity", pgtype.DateOID, "infinity"},
+		{"date neg infinity", pgtype.DateOID, "-infinity"},
+		{"timestamp infinity", pgtype.TimestampOID, "infinity"},
+		{"timestamptz neg infinity", pgtype.TimestamptzOID, "-infinity"},
+		{"numeric array infinity", pgtype.NumericArrayOID, "{1.5,Infinity}"},
+		{"timestamptz array infinity", pgtype.TimestamptzArrayOID, "{2026-01-01 00:00:00+00,infinity}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			val, err := p.decodeColumn(tc.oid, []byte(tc.value))
+			if err != nil {
+				t.Fatalf("decodeColumn(%s) should defer rejection to JSON marshal for lossless quarantine, got error: %v", tc.name, err)
+			}
+			encoded, err := json.Marshal(val)
+			if err == nil {
+				t.Fatalf("expected json.Marshal error for %s, silently marshaled to %s", tc.name, encoded)
+			}
+		})
+	}
+}
+
+func TestPGOutputParser_ReleasesBytesOnPluginMismatch(t *testing.T) {
+	p := NewPGOutputParser(PGOutputConfig{BufferSize: 1})
+	released := false
+	in := make(chan *RawMessage, 1)
+	in <- &RawMessage{
+		Plugin:       PluginWal2JSON,
+		ReleaseBytes: func() { released = true },
+	}
+	close(in)
+
+	out, err := p.Parse(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range out {
+	}
+	if !released {
+		t.Fatal("expected ReleaseBytes to be called for mismatched plugin message")
+	}
+}
+
+func TestSpillDirectMessagePathPreservesOrderSchemaAndFilter(t *testing.T) {
+	p := NewPGOutputParser(PGOutputConfig{
+		MaxTxBufferSize: 1,
+		SpillDir:        t.TempDir(),
+		TableFilter:     map[string]struct{}{"public.t": {}},
+	})
+	p.tx = &txBuffer{xid: 1}
+	p.relations[1] = relationInfo{ID: 1, Schema: "public", Table: "t", Columns: []string{"c1"}, ColumnTypes: []uint32{pgtype.TextOID}}
+	p.relations[2] = relationInfo{ID: 2, Schema: "public", Table: "ignored", Columns: []string{"c1"}, ColumnTypes: []uint32{pgtype.TextOID}}
+	out := make(chan *model.WALEvent, 8)
+
+	// Row 1 buffered in memory; row 2 triggers spill; row 3 (ignored) and row 4 (after schema change) hit spillLogicalMessage directly.
+	raw1 := encodeInsertMessage(1, "v1")
+	m1, _ := parseLogical(raw1)
+	if err := p.handlePGOutputMessage(context.Background(), raw1, m1, out); err != nil {
+		t.Fatal(err)
+	}
+
+	raw2 := encodeInsertMessage(1, "v2")
+	m2, _ := parseLogical(raw2)
+	if err := p.handlePGOutputMessage(context.Background(), raw2, m2, out); err != nil {
+		t.Fatal(err)
+	}
+	if p.tx.spill == nil {
+		t.Fatal("expected spill to activate on second row")
+	}
+
+	rawIgnored := encodeInsertMessage(2, "skip-me")
+	mIgnored, _ := parseLogical(rawIgnored)
+	if err := p.handlePGOutputMessage(context.Background(), rawIgnored, mIgnored, out); err != nil {
+		t.Fatal(err)
+	}
+
+	rel := p.relations[1]
+	rel.Columns = []string{"c2"}
+	p.relations[1] = rel
+
+	raw3 := encodeInsertMessage(1, "v3")
+	m3, _ := parseLogical(raw3)
+	if err := p.handlePGOutputMessage(context.Background(), raw3, m3, out); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := p.handlePGOutputMessage(context.Background(), nil, &pglogrepl.CommitMessage{CommitLSN: 100, TransactionEndLSN: 101}, out); err != nil {
+		t.Fatal(err)
+	}
+
+	e1, e2, e3, commit := <-out, <-out, <-out, <-out
+	defer model.ReleaseWALEvent(e1)
+	defer model.ReleaseWALEvent(e2)
+	defer model.ReleaseWALEvent(e3)
+	defer model.ReleaseWALEvent(commit)
+
+	if e1.NewValues["c1"] != "v1" || e2.NewValues["c1"] != "v2" || e3.NewValues["c2"] != "v3" {
+		t.Fatalf("unexpected spilled values: %v %v %v", e1.NewValues, e2.NewValues, e3.NewValues)
+	}
+	if e1.SeqInTx != 0 || e2.SeqInTx != 1 || e3.SeqInTx != 2 || !commit.Commit {
+		t.Fatalf("unexpected seq/commit: %d %d %d commit=%v", e1.SeqInTx, e2.SeqInTx, e3.SeqInTx, commit.Commit)
+	}
+}

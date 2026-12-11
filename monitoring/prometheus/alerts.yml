@@ -36,7 +36,7 @@ groups:
         annotations:
           summary: "No process owns the CDC slot"
       - alert: CDCReplicationStale
-        expr: time() - cdc_wal_last_receive_seconds > 90 and time() - cdc_wal_last_ack_seconds > 90
+        expr: (cdc_wal_last_receive_seconds > 0 or cdc_wal_last_ack_seconds > 0) and (time() - cdc_wal_last_receive_seconds > 90) and (time() - cdc_wal_last_ack_seconds > 90)
         for: 1m
         labels: {severity: critical}
         annotations:

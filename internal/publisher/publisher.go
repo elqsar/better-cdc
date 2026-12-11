@@ -139,8 +139,10 @@ type BatchPublisher interface {
 type BatchResult struct {
 	// Total number of items in the batch
 	Total int
-	// Number of successfully acknowledged items
+	// Number of successfully handled items (live-published plus quarantined/skipped)
 	Succeeded int
+	// Number of handled items that were quarantined or skipped rather than live-published
+	Quarantined int
 	// Number of failed items
 	Failed int
 	// FirstError is the first error encountered, if any

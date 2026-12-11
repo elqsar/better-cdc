@@ -21,6 +21,9 @@ func runDLQ(ctx context.Context, cfg config.Config, logger *zap.Logger, args []s
 		return fmt.Errorf("usage: cdc-handler dlq list | inspect <event-id> | redrive [--skip <event-id>] (repeatable)")
 	}
 	cfg.PublishFailurePolicy = "dlq"
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("invalid DLQ configuration: %w", err)
+	}
 	pub, err := buildPublisher(cfg, logger)
 	if err != nil {
 		return err
@@ -29,16 +32,16 @@ func runDLQ(ctx context.Context, cfg config.Config, logger *zap.Logger, args []s
 	if !ok {
 		return fmt.Errorf("DLQ requires JetStream")
 	}
-	if err = p.Connect(); err != nil {
-		return err
-	}
-	defer func() { _ = p.Close() }()
-	encode := json.NewEncoder(out)
 	switch args[0] {
 	case "list":
 		if len(args) != 1 {
 			return fmt.Errorf("usage: dlq list")
 		}
+		if err = p.ConnectDLQReadOnly(ctx); err != nil {
+			return err
+		}
+		defer func() { _ = p.Close() }()
+		encode := json.NewEncoder(out)
 		return p.WalkDLQ(ctx, func(seq uint64, rec publisher.DeadLetterRecord) error {
 			return encode.Encode(struct {
 				Sequence uint64                     `json:"sequence"`
@@ -49,9 +52,14 @@ func runDLQ(ctx context.Context, cfg config.Config, logger *zap.Logger, args []s
 		if len(args) != 2 {
 			return fmt.Errorf("usage: dlq inspect <event-id>")
 		}
+		if err = p.ConnectDLQReadOnly(ctx); err != nil {
+			return err
+		}
+		defer func() { _ = p.Close() }()
+		encode := json.NewEncoder(out)
 		found := false
 		err = p.WalkDLQ(ctx, func(_ uint64, rec publisher.DeadLetterRecord) error {
-			if rec.EventID != args[1] || found {
+			if rec.EventID != args[1] {
 				return nil
 			}
 			found = true
@@ -59,7 +67,10 @@ func runDLQ(ctx context.Context, cfg config.Config, logger *zap.Logger, args []s
 			if err != nil {
 				return err
 			}
-			return encode.Encode(obj)
+			if err := encode.Encode(obj); err != nil {
+				return err
+			}
+			return publisher.ErrStopWalk
 		})
 		if err == nil && !found {
 			return fmt.Errorf("event not found")
@@ -70,6 +81,11 @@ func runDLQ(ctx context.Context, cfg config.Config, logger *zap.Logger, args []s
 		if err != nil {
 			return err
 		}
+		if err = p.ConnectForRedrive(ctx); err != nil {
+			return err
+		}
+		defer func() { _ = p.Close() }()
+		encode := json.NewEncoder(out)
 		skipped, err := p.RedriveDLQ(ctx, skip, func(ctx context.Context, obj *publisher.RecoveryObject) error {
 			data, subject := obj.Payload, obj.Subject
 			if len(data) == 0 {

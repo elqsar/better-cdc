@@ -104,7 +104,9 @@ func (m *Monitor) Run(ctx context.Context) {
 			}
 		}
 		if err != nil && conn != nil {
-			_ = conn.Close(pollCtx)
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
+			_ = conn.Close(closeCtx)
+			closeCancel()
 			conn = nil
 		}
 		cancel()

@@ -56,6 +56,7 @@ func TestPgTime_UnmarshalJSON(t *testing.T) {
 		{name: "rfc3339", input: `"2024-01-15T10:30:00Z"`, isZero: false},
 		{name: "pg format", input: `"2024-01-15 10:30:00.123456-05:00"`, isZero: false},
 		{name: "pg format short tz", input: `"2024-01-15 10:30:00-05"`, isZero: false},
+		{name: "single char non-string", input: `1`, wantErr: true},
 		{name: "invalid", input: `"not-a-date"`, wantErr: true},
 	}
 	for _, tt := range tests {
@@ -104,5 +105,57 @@ func TestPgTime_InStruct(t *testing.T) {
 	expected := time.Date(2024, 1, 15, 15, 30, 0, 123456000, time.UTC)
 	if !msg.Timestamp.Equal(expected) {
 		t.Fatalf("expected %v, got %v", expected, msg.Timestamp.Time)
+	}
+}
+
+func TestWal2JSONParser_ReleasesBytesOnPluginMismatch(t *testing.T) {
+	p := NewWal2JSONParser(Wal2JSONConfig{Logger: zap.NewNop(), BufferSize: 1})
+	released := false
+	in := make(chan *RawMessage, 1)
+	in <- &RawMessage{
+		Plugin:       PluginPGOutput,
+		ReleaseBytes: func() { released = true },
+	}
+	close(in)
+
+	out, err := p.Parse(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range out {
+	}
+	if !released {
+		t.Fatal("expected ReleaseBytes to be called on mismatched plugin")
+	}
+}
+
+func TestWal2JSONParser_ContextCancelOnBudgetAcquireIsNotFatal(t *testing.T) {
+	// Very small budget so the second event blocks in bytesBudget.Acquire.
+	p := NewWal2JSONParser(Wal2JSONConfig{
+		Logger:         zap.NewNop(),
+		BufferSize:     2,
+		MaxBufferBytes: 1,
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	in := make(chan *RawMessage, 2)
+	in <- &RawMessage{Plugin: PluginWal2JSON, WALStart: 1, Data: []byte(`{"action":"B","xid":1}`)}
+	in <- &RawMessage{Plugin: PluginWal2JSON, WALStart: 2, Data: []byte(`{"action":"I","xid":1,"schema":"public","table":"t","columns":[{"name":"id","value":1}]}`)}
+
+	out, err := p.Parse(ctx, in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Do not release the first event so the second event blocks in Acquire.
+	first := <-out
+	time.Sleep(20 * time.Millisecond)
+	cancel()
+
+	for range out {
+	}
+	if first.ReleaseBytes != nil {
+		first.ReleaseBytes()
+	}
+	if err := p.Err(); err != nil {
+		t.Fatalf("expected nil fatal error on context cancel, got %v", err)
 	}
 }

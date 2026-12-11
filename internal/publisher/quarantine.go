@@ -15,6 +15,9 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+// ErrStopWalk terminates WalkDLQ early without returning an error.
+var ErrStopWalk = errors.New("stop DLQ walk")
+
 // quarantineStage is overridden only in integration builds for deterministic crash tests.
 var quarantineStage = func(string) {}
 
@@ -57,6 +60,20 @@ func (p *JetStreamPublisher) ensureQuarantine() error {
 		return err
 	}
 	return p.validateQuarantineBucket(&bucketInfo.Config)
+}
+
+// openExistingQuarantine binds to already-provisioned DLQ index and recovery
+// bucket resources without creating missing streams or buckets.
+func (p *JetStreamPublisher) openExistingQuarantine(ctx context.Context) error {
+	if _, err := p.js.StreamInfo(p.opts.DLQStream, nats.Context(ctx)); err != nil {
+		return fmt.Errorf("DLQ index %q: %w", p.opts.DLQStream, err)
+	}
+	obj, err := p.js.ObjectStore(p.opts.DLQBucket)
+	if err != nil {
+		return fmt.Errorf("DLQ object store %q: %w", p.opts.DLQBucket, err)
+	}
+	p.objects = obj
+	return nil
 }
 
 func (p *JetStreamPublisher) expectedQuarantineStreamConfig() *nats.StreamConfig {
@@ -188,6 +205,9 @@ func (p *JetStreamPublisher) WalkDLQ(ctx context.Context, visit func(uint64, Dea
 			return err
 		}
 		if err = visit(seq, rec); err != nil {
+			if errors.Is(err, ErrStopWalk) {
+				return nil
+			}
 			return err
 		}
 	}
@@ -216,11 +236,19 @@ func (p *JetStreamPublisher) RedriveDLQ(ctx context.Context, skip map[string]boo
 	}
 	defer func() { _ = sub.Unsubscribe() }()
 	for {
-		msgs, err := sub.Fetch(1, nats.MaxWait(time.Second))
-		if errors.Is(err, nats.ErrTimeout) {
+		if err := ctx.Err(); err != nil {
+			return skipped, err
+		}
+		fetchCtx, fetchCancel := context.WithTimeout(ctx, time.Second)
+		msgs, err := sub.Fetch(1, nats.Context(fetchCtx))
+		fetchCancel()
+		if errors.Is(err, nats.ErrTimeout) || errors.Is(err, context.DeadlineExceeded) {
+			if ctx.Err() != nil {
+				return skipped, ctx.Err()
+			}
 			// A quiet fetch is not proof of completion: a record can still be
 			// pending delivery or held in flight by an interrupted earlier run.
-			info, err := sub.ConsumerInfo()
+			info, err := p.js.ConsumerInfo(p.opts.DLQStream, "redrive", nats.Context(ctx))
 			if err != nil {
 				return skipped, err
 			}

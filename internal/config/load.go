@@ -71,7 +71,7 @@ func Load() (Config, error) {
 		}
 		cfg.CheckpointFreq = d
 	}
-	if v := os.Getenv("NATS_URL"); v != "" {
+	if v, ok := os.LookupEnv("NATS_URL"); ok {
 		cfg.NATSURLs = splitAndTrimCSV(v)
 	}
 	if v := os.Getenv("NATS_USERNAME"); v != "" {
@@ -233,18 +233,81 @@ func splitAndTrimCSV(v string) []string {
 }
 
 func databaseNameFromURL(raw string) string {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return ""
 	}
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return ""
+	if strings.HasPrefix(raw, "postgres://") || strings.HasPrefix(raw, "postgresql://") {
+		parsed, err := url.Parse(raw)
+		if err != nil {
+			return ""
+		}
+		if name := strings.Trim(parsed.Path, "/"); name != "" {
+			return name
+		}
+		return parsed.Query().Get("dbname")
 	}
-	name := strings.Trim(parsed.Path, "/")
-	if name == "" {
-		return ""
+	return databaseNameFromKeywordDSN(raw)
+}
+
+// databaseNameFromKeywordDSN extracts the dbname parameter from a PostgreSQL
+// libpq keyword/value connection string without leaking other parameters.
+func databaseNameFromKeywordDSN(dsn string) string {
+	i := 0
+	for i < len(dsn) {
+		for i < len(dsn) && (dsn[i] == ' ' || dsn[i] == '\t' || dsn[i] == '\n' || dsn[i] == '\r') {
+			i++
+		}
+		if i >= len(dsn) {
+			break
+		}
+		keyStart := i
+		for i < len(dsn) && dsn[i] != '=' && dsn[i] != ' ' && dsn[i] != '\t' && dsn[i] != '\n' && dsn[i] != '\r' {
+			i++
+		}
+		key := dsn[keyStart:i]
+		for i < len(dsn) && (dsn[i] == ' ' || dsn[i] == '\t' || dsn[i] == '\n' || dsn[i] == '\r') {
+			i++
+		}
+		if i >= len(dsn) || dsn[i] != '=' {
+			return ""
+		}
+		i++ // consume '='
+		for i < len(dsn) && (dsn[i] == ' ' || dsn[i] == '\t' || dsn[i] == '\n' || dsn[i] == '\r') {
+			i++
+		}
+		var val strings.Builder
+		if i < len(dsn) && dsn[i] == '\'' {
+			i++ // opening quote
+			for i < len(dsn) {
+				if dsn[i] == '\\' && i+1 < len(dsn) {
+					val.WriteByte(dsn[i+1])
+					i += 2
+					continue
+				}
+				if dsn[i] == '\'' {
+					i++ // closing quote
+					break
+				}
+				val.WriteByte(dsn[i])
+				i++
+			}
+		} else {
+			for i < len(dsn) && dsn[i] != ' ' && dsn[i] != '\t' && dsn[i] != '\n' && dsn[i] != '\r' {
+				if dsn[i] == '\\' && i+1 < len(dsn) {
+					val.WriteByte(dsn[i+1])
+					i += 2
+					continue
+				}
+				val.WriteByte(dsn[i])
+				i++
+			}
+		}
+		if key == "dbname" {
+			return val.String()
+		}
 	}
-	return name
+	return ""
 }
 
 func parseEnvInt(name, value string) (int, error) {

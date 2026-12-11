@@ -1,12 +1,14 @@
 package parser
 
 import (
+	"bufio"
 	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,6 +30,11 @@ type relationInfo struct {
 	KeyColumns  []bool
 }
 
+type cachedRelation struct {
+	rel     relationInfo
+	encoded json.RawMessage
+}
+
 type txBuffer struct {
 	xid         uint32
 	beginLSN    pglogrepl.LSN
@@ -35,12 +42,12 @@ type txBuffer struct {
 	commitTime  time.Time
 	memoryBytes int64
 	events      []*model.WALEvent
-	rawMsgs     [][]byte
 	spill       *txSpill
 }
 
 type txSpill struct {
 	file           *os.File
+	bw             *bufio.Writer
 	path           string
 	written, limit int64
 }
@@ -52,6 +59,7 @@ func newTxSpill(dir string, limit int64) (*txSpill, error) {
 	}
 	return &txSpill{
 		file:  file,
+		bw:    bufio.NewWriterSize(file, 64<<10),
 		path:  file.Name(),
 		limit: limit,
 	}, nil
@@ -61,19 +69,20 @@ func (s *txSpill) Write(raw []byte) error {
 	if s == nil {
 		return nil
 	}
-	if int64(len(raw))+8 > s.limit-s.written {
+	recordBytes := int64(len(raw)) + 8
+	if recordBytes > s.limit-s.written {
 		return fmt.Errorf("transaction spill byte limit exceeded")
 	}
-	s.written += int64(len(raw)) + 8
-	metrics.Pilot.SpillBytes.Set(s.written)
 	var size [8]byte
 	binary.LittleEndian.PutUint64(size[:], uint64(len(raw)))
-	if _, err := s.file.Write(size[:]); err != nil {
+	if _, err := s.bw.Write(size[:]); err != nil {
 		return fmt.Errorf("write tx spill size: %w", err)
 	}
-	if _, err := s.file.Write(raw); err != nil {
+	if _, err := s.bw.Write(raw); err != nil {
 		return fmt.Errorf("write tx spill payload: %w", err)
 	}
+	s.written += recordBytes
+	metrics.Pilot.SpillBytes.Set(s.written)
 	return nil
 }
 
@@ -81,12 +90,18 @@ func (s *txSpill) Replay(fn func([]byte) error) error {
 	if s == nil {
 		return nil
 	}
+	if s.bw != nil {
+		if err := s.bw.Flush(); err != nil {
+			return fmt.Errorf("flush tx spill: %w", err)
+		}
+	}
 	if _, err := s.file.Seek(0, io.SeekStart); err != nil {
 		return fmt.Errorf("seek tx spill: %w", err)
 	}
+	br := bufio.NewReaderSize(s.file, 64<<10)
 	var size [8]byte
 	for {
-		_, err := io.ReadFull(s.file, size[:])
+		_, err := io.ReadFull(br, size[:])
 		if err != nil {
 			if err == io.EOF {
 				return nil
@@ -101,7 +116,7 @@ func (s *txSpill) Replay(fn func([]byte) error) error {
 			return fmt.Errorf("invalid spill record length %d", n)
 		}
 		raw := make([]byte, int(n))
-		if _, err := io.ReadFull(s.file, raw); err != nil {
+		if _, err := io.ReadFull(br, raw); err != nil {
 			return fmt.Errorf("read tx spill payload: %w", err)
 		}
 		if err := fn(raw); err != nil {
@@ -145,10 +160,9 @@ type PGOutputParser struct {
 	tableFilter                               map[string]struct{}
 	typeMap                                   *pgtype.Map
 	relations                                 map[uint32]relationInfo
+	relCache                                  map[uint32]cachedRelation
 	tx                                        *txBuffer
 	logger                                    *zap.Logger
-	lagGauge                                  *metrics.Gauge
-	errs                                      *metrics.Counter
 	bufferSize                                int
 	maxTxBufferSize                           int
 	promMetrics                               *metrics.Metrics
@@ -172,13 +186,15 @@ func NewPGOutputParser(cfg PGOutputConfig) *PGOutputParser {
 		cfg.MaxSpillBytes = 1 << 30
 	}
 	return &PGOutputParser{
-		maxBufferBytes: cfg.MaxBufferBytes, maxTxBytes: cfg.MaxTxBytes, maxSpillBytes: cfg.MaxSpillBytes, spillDir: cfg.SpillDir,
+		maxBufferBytes:  cfg.MaxBufferBytes,
+		maxTxBytes:      cfg.MaxTxBytes,
+		maxSpillBytes:   cfg.MaxSpillBytes,
+		spillDir:        cfg.SpillDir,
 		tableFilter:     cfg.TableFilter,
 		typeMap:         pgtype.NewMap(),
 		relations:       make(map[uint32]relationInfo),
+		relCache:        make(map[uint32]cachedRelation),
 		logger:          logger,
-		lagGauge:        metrics.NewGauge("replication_lag_ms"),
-		errs:            metrics.NewCounter("decode_errors"),
 		bufferSize:      cfg.BufferSize,
 		maxTxBufferSize: cfg.MaxTxBufferSize,
 		promMetrics:     metrics.GlobalMetrics,
@@ -205,9 +221,13 @@ func (p *PGOutputParser) Parse(ctx context.Context, stream <-chan *RawMessage) (
 				if msg.Reset {
 					p.cleanupTx()
 					p.relations = make(map[uint32]relationInfo)
+					p.relCache = make(map[uint32]cachedRelation)
 					continue
 				}
 				if msg.Plugin != PluginPGOutput && msg.Plugin != "" {
+					if msg.ReleaseBytes != nil {
+						msg.ReleaseBytes()
+					}
 					continue
 				}
 				logical, err := parseLogical(msg.Data)
@@ -215,7 +235,6 @@ func (p *PGOutputParser) Parse(ctx context.Context, stream <-chan *RawMessage) (
 					msg.ReleaseBytes()
 				}
 				if err != nil {
-					p.errs.Inc()
 					p.promMetrics.DecodeErrors.Inc()
 					fatal := fmt.Errorf("parse pgoutput message failed: %w", err)
 					p.setFatalError(fatal)
@@ -304,7 +323,6 @@ func (p *PGOutputParser) handlePGOutputMessage(ctx context.Context, rawData []by
 		p.tx.commitTime = m.CommitTime
 		if !m.CommitTime.IsZero() {
 			lag := time.Since(m.CommitTime).Milliseconds()
-			p.lagGauge.Set(lag)
 			p.promMetrics.ReplicationLag.Set(lag)
 		}
 		if p.tx.spill == nil {
@@ -314,10 +332,7 @@ func (p *PGOutputParser) handlePGOutputMessage(ctx context.Context, rawData []by
 					continue
 				}
 				p.enrichEventForCommit(evt, checkpointPos, seq)
-				recoveryLen, err := p.tx.recoveryLen(i, evt)
-				if err != nil {
-					return err
-				}
+				recoveryLen := estimateRecoverySize(evt.Recovery)
 				if err := p.reserveEvent(ctx, evt, recoveryLen); err != nil {
 					return err
 				}
@@ -362,6 +377,9 @@ func (p *PGOutputParser) handlePGOutputMessage(ctx context.Context, rawData []by
 		if p.tx == nil {
 			return fmt.Errorf("row change outside transaction")
 		}
+		if p.tx.spill != nil {
+			return p.spillLogicalMessage(ctx, rawData, logical)
+		}
 		events, err := p.buildEventsForReplay(logical)
 		if err != nil {
 			return err
@@ -388,7 +406,6 @@ func (p *PGOutputParser) cleanupTx() {
 		}
 	}
 	p.tx.events = nil
-	p.tx.rawMsgs = nil
 	if p.tx.spill != nil {
 		if err := p.tx.spill.CloseAndRemove(); err != nil {
 			p.logger.Warn("cleanup tx spill failed", zap.Error(err))
@@ -406,7 +423,6 @@ func (p *PGOutputParser) finishTx() error {
 		return nil
 	}
 	p.tx.events = nil
-	p.tx.rawMsgs = nil
 	if p.tx.spill != nil {
 		if err := p.tx.spill.CloseAndRemove(); err != nil {
 			return err
@@ -449,7 +465,7 @@ func (p *PGOutputParser) emitSpilledEvents(ctx context.Context, checkpointPos mo
 		if err := decodeExactJSON(raw, &capsule); err != nil {
 			return err
 		}
-		evt, err := RestoreChange(&capsule)
+		evt, err := restoreChangeWith(&capsule, p.typeMap)
 		if err != nil {
 			return err
 		}
@@ -543,15 +559,9 @@ func (p *PGOutputParser) bufferOrSpillEvents(ctx context.Context, _ []byte, even
 			}
 		}
 	}()
-	var records [][]byte
 	var bytes int64
 	for _, evt := range events {
-		raw, err := json.Marshal(evt.Recovery)
-		if err != nil {
-			return err
-		}
-		records = append(records, raw)
-		bytes += int64(len(raw))*4 + 512
+		bytes += int64(estimateRecoverySize(evt.Recovery))*4 + 512
 	}
 	if p.tx.spill == nil && ((p.maxTxBufferSize > 0 && len(p.tx.events)+len(events) > p.maxTxBufferSize) || p.tx.memoryBytes+bytes > p.maxTxBytes) {
 		spill, err := newTxSpill(p.spillDir, p.maxSpillBytes)
@@ -560,7 +570,11 @@ func (p *PGOutputParser) bufferOrSpillEvents(ctx context.Context, _ []byte, even
 		}
 		p.tx.spill = spill
 		p.promMetrics.TxBufferOverflows.Inc()
-		for _, raw := range p.tx.rawMsgs {
+		for _, evt := range p.tx.events {
+			raw, err := json.Marshal(evt.Recovery)
+			if err != nil {
+				return err
+			}
 			if err := spill.Write(raw); err != nil {
 				return err
 			}
@@ -569,11 +583,16 @@ func (p *PGOutputParser) bufferOrSpillEvents(ctx context.Context, _ []byte, even
 			model.ReleaseWALEvent(evt)
 		}
 		p.tx.events = nil
-		p.tx.rawMsgs = nil
 		p.tx.memoryBytes = 0
+		p.promMetrics.TxBufferSize.Set(0)
+		metrics.Pilot.TxBytes.Set(0)
 	}
 	if p.tx.spill != nil {
-		for _, raw := range records {
+		for _, evt := range events {
+			raw, err := json.Marshal(evt.Recovery)
+			if err != nil {
+				return err
+			}
 			if err := p.tx.spill.Write(raw); err != nil {
 				return err
 			}
@@ -584,12 +603,112 @@ func (p *PGOutputParser) bufferOrSpillEvents(ctx context.Context, _ []byte, even
 		return err
 	}
 	p.tx.events = append(p.tx.events, events...)
-	p.tx.rawMsgs = append(p.tx.rawMsgs, records...)
 	p.tx.memoryBytes += bytes
 	metrics.Pilot.TxBytes.Set(p.tx.memoryBytes)
 	retained = true
 	p.promMetrics.TxBufferSize.Set(int64(len(p.tx.events)))
 	return nil
+}
+
+// spillLogicalMessage validates and writes an incoming message directly to the
+// active spill file without allocating/decoding intermediate row value maps.
+func (p *PGOutputParser) spillLogicalMessage(ctx context.Context, rawData []byte, logical pglogrepl.Message) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	switch m := logical.(type) {
+	case *pglogrepl.InsertMessage:
+		if m.Tuple == nil {
+			return fmt.Errorf("insert missing tuple")
+		}
+		return p.spillRowChange(m.RelationID, m.Tuple.Columns, nil, rawData)
+	case *pglogrepl.UpdateMessage:
+		if m.NewTuple == nil {
+			return fmt.Errorf("update missing tuple")
+		}
+		var oldCols []*pglogrepl.TupleDataColumn
+		if m.OldTuple != nil {
+			oldCols = m.OldTuple.Columns
+		}
+		return p.spillRowChange(m.RelationID, m.NewTuple.Columns, oldCols, rawData)
+	case *pglogrepl.DeleteMessage:
+		if m.OldTuple == nil {
+			return fmt.Errorf("delete missing tuple")
+		}
+		return p.spillRowChange(m.RelationID, m.OldTuple.Columns, nil, rawData)
+	case *pglogrepl.TruncateMessage:
+		rels := make(map[uint32]relationInfo, len(m.RelationIDs))
+		for _, id := range m.RelationIDs {
+			rel := p.lookupRelation(id)
+			if rel.ID == 0 {
+				return fmt.Errorf("unknown relation")
+			}
+			rels[id] = rel
+		}
+		metadata, err := json.Marshal(rels)
+		if err != nil {
+			return err
+		}
+		for i, id := range m.RelationIDs {
+			rel := rels[id]
+			if len(p.tableFilter) > 0 {
+				if _, ok := p.tableFilter[rel.Schema+"."+rel.Table]; !ok {
+					continue
+				}
+			}
+			capsule := &model.RecoveryChange{
+				Version:   1,
+				Plugin:    string(PluginPGOutput),
+				Data:      rawData,
+				Relations: metadata,
+				Index:     i,
+				LSN:       p.tx.beginLSN.String(),
+				TxID:      uint64(p.tx.xid),
+			}
+			raw, err := json.Marshal(capsule)
+			if err != nil {
+				return err
+			}
+			if err := p.tx.spill.Write(raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("unexpected row message %T", logical)
+	}
+}
+
+func (p *PGOutputParser) spillRowChange(relID uint32, cols, oldCols []*pglogrepl.TupleDataColumn, rawData []byte) error {
+	rel := p.lookupRelation(relID)
+	if rel.ID == 0 {
+		return fmt.Errorf("unknown relation")
+	}
+	if len(p.tableFilter) > 0 {
+		if _, ok := p.tableFilter[rel.Schema+"."+rel.Table]; !ok {
+			return nil
+		}
+	}
+	if len(cols) != len(rel.Columns) {
+		return fmt.Errorf("tuple column count %d differs from relation %d", len(cols), len(rel.Columns))
+	}
+	if oldCols != nil && len(oldCols) != len(rel.Columns) {
+		return fmt.Errorf("tuple column count %d differs from relation %d", len(oldCols), len(rel.Columns))
+	}
+	capsule := &model.RecoveryChange{
+		Version:   1,
+		Plugin:    string(PluginPGOutput),
+		Data:      rawData,
+		Relations: p.singleRelationMetadata(relID, rel),
+		Index:     0,
+		LSN:       p.tx.beginLSN.String(),
+		TxID:      uint64(p.tx.xid),
+	}
+	raw, err := json.Marshal(capsule)
+	if err != nil {
+		return err
+	}
+	return p.tx.spill.Write(raw)
 }
 
 func (p *PGOutputParser) lookupRelation(relID uint32) relationInfo {
@@ -671,6 +790,48 @@ func (p *PGOutputParser) populateTupleColumnMap(out map[string]interface{}, rel 
 	return out, nil
 }
 
+// unrepresentableValue defers rejection of valid PostgreSQL values that have no
+// exact JSON encoding (such as NUMERIC Infinity/-Infinity/NaN and temporal
+// infinity/-infinity) until JSON marshaling, so the engine routes them through
+// its failure policy (lossless quarantine or crash) rather than silently
+// corrupting them or failing the decoder mid-stream.
+type unrepresentableValue struct {
+	pgType string
+	raw    string
+}
+
+func (u unrepresentableValue) MarshalJSON() ([]byte, error) {
+	return nil, fmt.Errorf("postgresql %s value %q cannot be represented in JSON", u.pgType, u.raw)
+}
+
+func sanitizeDecodedValue(v any) any {
+	switch x := v.(type) {
+	case pgtype.Numeric:
+		if !x.Valid {
+			return nil
+		}
+		if x.NaN {
+			return unrepresentableValue{pgType: "numeric", raw: "NaN"}
+		}
+		if x.InfinityModifier != pgtype.Finite {
+			return unrepresentableValue{pgType: "numeric", raw: x.InfinityModifier.String()}
+		}
+		return x
+	case pgtype.InfinityModifier:
+		if x != pgtype.Finite {
+			return unrepresentableValue{pgType: "temporal", raw: x.String()}
+		}
+		return x
+	case []any:
+		for i, elem := range x {
+			x[i] = sanitizeDecodedValue(elem)
+		}
+		return x
+	default:
+		return v
+	}
+}
+
 func (p *PGOutputParser) decodeColumn(oid uint32, data []byte) (interface{}, error) {
 	if oid == pgtype.JSONOID || oid == pgtype.JSONBOID {
 		var value any
@@ -683,7 +844,7 @@ func (p *PGOutputParser) decodeColumn(oid uint32, data []byte) (interface{}, err
 			if err != nil {
 				return nil, fmt.Errorf("decode column oid %d: %w", oid, err)
 			}
-			return value, nil
+			return sanitizeDecodedValue(value), nil
 		}
 	}
 	// Unknown PostgreSQL types have an explicit text fallback, never a failed known codec.
@@ -700,14 +861,44 @@ func unavailableColumns(rel relationInfo, cols []*pglogrepl.TupleDataColumn) []s
 	return names
 }
 
-// recoveryLen returns the encoded size of event i's recovery capsule, reusing
-// the bytes buffered alongside it instead of marshaling it again.
-func (tx *txBuffer) recoveryLen(i int, evt *model.WALEvent) (int, error) {
-	if i < len(tx.rawMsgs) {
-		return len(tx.rawMsgs[i]), nil
+// estimateRecoverySize returns a conservative byte-size estimate for a recovery
+// capsule without marshaling it to JSON on the hot in-memory path.
+func estimateRecoverySize(c *model.RecoveryChange) int {
+	if c == nil {
+		return 0
 	}
-	raw, err := json.Marshal(evt.Recovery)
-	return len(raw), err
+	return ((len(c.Data)+2)/3)*4 + len(c.Relations) + 160
+}
+
+func relationInfoEqual(a, b relationInfo) bool {
+	return a.ID == b.ID &&
+		a.Schema == b.Schema &&
+		a.Table == b.Table &&
+		slices.Equal(a.Columns, b.Columns) &&
+		slices.Equal(a.ColumnTypes, b.ColumnTypes) &&
+		slices.Equal(a.KeyColumns, b.KeyColumns)
+}
+
+func (p *PGOutputParser) singleRelationMetadata(id uint32, rel relationInfo) json.RawMessage {
+	if p.relCache == nil {
+		p.relCache = make(map[uint32]cachedRelation)
+	}
+	if cached, ok := p.relCache[id]; ok && relationInfoEqual(cached.rel, rel) {
+		return cached.encoded
+	}
+	encoded, _ := json.Marshal(map[uint32]relationInfo{id: rel})
+	p.relCache[id] = cachedRelation{
+		rel: relationInfo{
+			ID:          rel.ID,
+			Schema:      rel.Schema,
+			Table:       rel.Table,
+			Columns:     append([]string(nil), rel.Columns...),
+			ColumnTypes: append([]uint32(nil), rel.ColumnTypes...),
+			KeyColumns:  append([]bool(nil), rel.KeyColumns...),
+		},
+		encoded: encoded,
+	}
+	return encoded
 }
 
 // reserveEvent accounts an event against the output budget. recoveryLen is the
@@ -731,7 +922,7 @@ func (p *PGOutputParser) reserveEvent(ctx context.Context, evt *model.WALEvent, 
 }
 
 func (p *PGOutputParser) attachRecovery(events []*model.WALEvent, raw []byte, logical pglogrepl.Message) {
-	if len(raw) == 0 {
+	if len(raw) == 0 || len(events) == 0 {
 		return
 	}
 	var ids []uint32
@@ -745,11 +936,22 @@ func (p *PGOutputParser) attachRecovery(events []*model.WALEvent, raw []byte, lo
 	case *pglogrepl.TruncateMessage:
 		ids = m.RelationIDs
 	}
+	var metadata json.RawMessage
+	if len(ids) == 1 {
+		rel := p.relations[ids[0]]
+		metadata = p.singleRelationMetadata(ids[0], rel)
+		rawCopy := append([]byte(nil), raw...)
+		for _, evt := range events {
+			evt.Recovery = &model.RecoveryChange{Version: 1, Plugin: string(PluginPGOutput), Data: rawCopy, Relations: metadata, Index: 0, LSN: evt.LSN, TxID: evt.TxID}
+		}
+		return
+	}
 	rels := make(map[uint32]relationInfo, len(ids))
 	for _, id := range ids {
 		rels[id] = p.relations[id]
 	}
-	metadata, _ := json.Marshal(rels)
+	metadata, _ = json.Marshal(rels)
+	rawCopy := append([]byte(nil), raw...)
 	for _, evt := range events {
 		index := 0
 		for i, id := range ids {
@@ -759,12 +961,16 @@ func (p *PGOutputParser) attachRecovery(events []*model.WALEvent, raw []byte, lo
 				break
 			}
 		}
-		evt.Recovery = &model.RecoveryChange{Version: 1, Plugin: string(PluginPGOutput), Data: append([]byte(nil), raw...), Relations: metadata, Index: index, LSN: evt.LSN, TxID: evt.TxID}
+		evt.Recovery = &model.RecoveryChange{Version: 1, Plugin: string(PluginPGOutput), Data: rawCopy, Relations: metadata, Index: index, LSN: evt.LSN, TxID: evt.TxID}
 	}
 }
 
 // RestoreChange reconstructs one change independently of current database schema.
 func RestoreChange(c *model.RecoveryChange) (*model.WALEvent, error) {
+	return restoreChangeWith(c, nil)
+}
+
+func restoreChangeWith(c *model.RecoveryChange, typeMap *pgtype.Map) (*model.WALEvent, error) {
 	if c == nil || c.Version != 1 {
 		return nil, fmt.Errorf("unsupported recovery capsule")
 	}
@@ -774,11 +980,18 @@ func RestoreChange(c *model.RecoveryChange) (*model.WALEvent, error) {
 	case PluginWal2JSON:
 		events, err = decodeWal2JSON(c.WALStart, c.Data, nil)
 	case PluginPGOutput:
-		p := NewPGOutputParser(PGOutputConfig{})
-		if err = json.Unmarshal(c.Relations, &p.relations); err != nil {
+		if typeMap == nil {
+			typeMap = pgtype.NewMap()
+		}
+		rels := make(map[uint32]relationInfo)
+		if err = json.Unmarshal(c.Relations, &rels); err != nil {
 			return nil, err
 		}
-		p.tx = &txBuffer{xid: uint32(c.TxID)}
+		p := &PGOutputParser{
+			typeMap:   typeMap,
+			relations: rels,
+			tx:        &txBuffer{xid: uint32(c.TxID)},
+		}
 		var m pglogrepl.Message
 		m, err = parseLogical(c.Data)
 		if err == nil {

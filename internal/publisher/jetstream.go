@@ -29,8 +29,6 @@ type JetStreamPublisher struct {
 	nc            *nats.Conn
 	js            nats.JetStreamContext
 	logger        *zap.Logger
-	publishedCnt  *metrics.Counter
-	ackFailCnt    *metrics.Counter
 	promMetrics   *metrics.Metrics
 }
 
@@ -87,15 +85,13 @@ func NewJetStreamPublisher(opts JetStreamOptions, logger *zap.Logger) *JetStream
 		opts.DLQIndexMaxBytes = 64 << 20
 	}
 	return &JetStreamPublisher{
-		opts:         opts,
-		logger:       logger,
-		publishedCnt: metrics.NewCounter("jetstream_published"),
-		ackFailCnt:   metrics.NewCounter("jetstream_ack_failures"),
-		promMetrics:  metrics.GlobalMetrics,
+		opts:        opts,
+		logger:      logger,
+		promMetrics: metrics.GlobalMetrics,
 	}
 }
 
-func (p *JetStreamPublisher) Connect() error {
+func (p *JetStreamPublisher) connectNATS() error {
 	if len(p.opts.URLs) == 0 {
 		return fmt.Errorf("no NATS URLs provided")
 	}
@@ -139,12 +135,28 @@ func (p *JetStreamPublisher) Connect() error {
 	}
 	p.nc = nc
 	p.js = js
-	if err := p.ensureStream(); err != nil {
+	return nil
+}
+
+func (p *JetStreamPublisher) cleanupFailedConnect() {
+	if p.nc != nil {
 		_ = p.nc.Drain()
+	}
+	p.nc = nil
+	p.js = nil
+	p.objects = nil
+}
+
+func (p *JetStreamPublisher) Connect() error {
+	if err := p.connectNATS(); err != nil {
+		return err
+	}
+	if err := p.ensureStream(); err != nil {
+		p.cleanupFailedConnect()
 		return err
 	}
 	if err := p.ensureQuarantine(); err != nil {
-		_ = p.nc.Drain()
+		p.cleanupFailedConnect()
 		return err
 	}
 	p.connected.Store(true)
@@ -172,46 +184,87 @@ func (p *JetStreamPublisher) Connect() error {
 	return nil
 }
 
+// ConnectDLQReadOnly connects to existing DLQ index and object store resources
+// without creating streams/buckets, touching the live CDC stream, or spawning
+// background metric polling goroutines.
+func (p *JetStreamPublisher) ConnectDLQReadOnly(ctx context.Context) error {
+	if err := p.connectNATS(); err != nil {
+		return err
+	}
+	if err := p.openExistingQuarantine(ctx); err != nil {
+		p.cleanupFailedConnect()
+		return err
+	}
+	p.connected.Store(true)
+	return nil
+}
+
+// ConnectForRedrive connects to an existing live stream and existing DLQ
+// resources for redrive without creating missing streams/buckets or spawning
+// background metric polling goroutines.
+func (p *JetStreamPublisher) ConnectForRedrive(ctx context.Context) error {
+	if err := p.connectNATS(); err != nil {
+		return err
+	}
+	expected := p.expectedStreamConfig()
+	info, err := p.js.StreamInfo(expected.Name, nats.Context(ctx))
+	if err != nil {
+		p.cleanupFailedConnect()
+		return fmt.Errorf("lookup live stream %q: %w", expected.Name, err)
+	}
+	if err := validateStreamConfig(&info.Config, expected); err != nil {
+		p.cleanupFailedConnect()
+		return fmt.Errorf("existing stream %q does not match configuration: %w", expected.Name, err)
+	}
+	if err := p.openExistingQuarantine(ctx); err != nil {
+		p.cleanupFailedConnect()
+		return err
+	}
+	p.connected.Store(true)
+	return nil
+}
+
 func (p *JetStreamPublisher) Publish(ctx context.Context, subject string, data []byte, eventID string) error {
 	if p.js == nil {
 		return fmt.Errorf("jetstream not connected")
 	}
-	opts := []nats.PubOpt{nats.ExpectStream(p.streamName())}
+	pubCtx, cancel := context.WithTimeout(ctx, p.publishTimeout())
+	defer cancel()
+
+	opts := []nats.PubOpt{nats.ExpectStream(p.streamName()), nats.Context(pubCtx)}
 	if eventID != "" {
 		opts = append(opts, nats.MsgId(eventID))
 	}
-	pa, err := p.js.PublishAsync(subject, data, opts...)
+	ack, err := p.js.Publish(subject, data, opts...)
 	if err != nil {
-		return fmt.Errorf("publish async: %w", err)
-	}
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case ack := <-pa.Ok():
-		if ack == nil {
-			return fmt.Errorf("nil ack received")
+		p.promMetrics.JetstreamAckFailure.Inc()
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		p.logger.Debug("published to jetstream", zap.String("subject", subject), zap.String("stream", ack.Stream), zap.Uint64("seq", ack.Sequence))
-		return nil
-	case err := <-pa.Err():
-		return fmt.Errorf("publish ack error: %w", err)
-	case <-time.After(p.publishTimeout()):
-		return fmt.Errorf("publish ack timeout")
+		return fmt.Errorf("publish: %w", err)
 	}
+	p.promMetrics.JetstreamPublished.Inc()
+	p.logger.Debug("published to jetstream", zap.String("subject", subject), zap.String("stream", ack.Stream), zap.Uint64("seq", ack.Sequence))
+	return nil
 }
 
 func (p *JetStreamPublisher) PublishWithRetries(ctx context.Context, subject string, data []byte, maxRetries int, eventID string) error {
 	var lastErr error
 	for i := 0; i <= maxRetries; i++ {
-		if err := p.Publish(ctx, subject, data, eventID); err != nil {
-			lastErr = err
-			if IsPermanentPublishError(err) {
-				return fmt.Errorf("permanent publish failure: %w", err)
-			}
+		if i > 0 {
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(backoff(i)):
+			case <-time.After(backoff(i - 1)):
+			}
+		}
+		if err := p.Publish(ctx, subject, data, eventID); err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if IsPermanentPublishError(err) {
+				return fmt.Errorf("permanent publish failure: %w", err)
 			}
 			continue
 		}
@@ -450,7 +503,6 @@ func (p *JetStreamPublisher) PublishBatchAsync(ctx context.Context, items []Publ
 		if err != nil {
 			pend.complete(false, err)
 			pending = append(pending, pend)
-			p.ackFailCnt.Inc()
 			p.promMetrics.JetstreamAckFailure.Inc()
 			continue
 		}
@@ -469,7 +521,6 @@ func (p *JetStreamPublisher) awaitPendingAck(pend *PendingAck, pa nats.PubAckFut
 	case ack := <-pa.Ok():
 		if ack != nil {
 			pend.complete(true, nil)
-			p.publishedCnt.Inc()
 			p.promMetrics.JetstreamPublished.Inc()
 			p.logger.Debug("async ack received",
 				zap.String("subject", subject),
@@ -477,15 +528,12 @@ func (p *JetStreamPublisher) awaitPendingAck(pend *PendingAck, pa nats.PubAckFut
 			return
 		}
 		pend.complete(false, fmt.Errorf("nil ack"))
-		p.ackFailCnt.Inc()
 		p.promMetrics.JetstreamAckFailure.Inc()
 	case err := <-pa.Err():
 		pend.complete(false, err)
-		p.ackFailCnt.Inc()
 		p.promMetrics.JetstreamAckFailure.Inc()
 	case <-time.After(p.publishTimeout()):
 		pend.complete(false, fmt.Errorf("ack timeout"))
-		p.ackFailCnt.Inc()
 		p.promMetrics.JetstreamAckFailure.Inc()
 	}
 }
