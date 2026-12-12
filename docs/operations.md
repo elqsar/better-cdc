@@ -35,7 +35,9 @@ between independently configured sources. NATS URLs are redacted in logs; prefer
 mounted credentials and CA/client certificate files, never secrets in images.
 
 Copy `deploy/pilot.env.example` to an untracked `deploy/pilot.env`, supply real
-endpoints and mounted secrets, then use `deploy/compose.pilot.yml`. The image runs
+endpoints and mounted secrets, then use `deploy/compose.pilot.yml`. The compose file
+pins `CDC_PLUGIN=pgoutput`, `PUBLISH_FAILURE_POLICY=dlq` and
+`UNSAFE_UNORDERED_ASYNC_PUBLISH=false`; values for these in `pilot.env` are ignored. The image runs
 as UID/GID 65532 with a read-only root. Its persistent spill directory must be
 writable by that user and private (0700); the image initializes this for a new
 named volume. One process holds an exclusive advisory lock for its slot directory.

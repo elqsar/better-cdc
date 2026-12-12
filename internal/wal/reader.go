@@ -61,7 +61,28 @@ type ErrorReporter interface {
 	Err() error
 }
 
-var sendStandbyStatusUpdate = pglogrepl.SendStandbyStatusUpdate
+var sendStandbyStatusUpdate = sendStandbyStatusUpdateWithDeadline
+
+// sendStandbyStatusUpdateWithDeadline enforces ctx's deadline on the socket
+// write. pglogrepl.SendStandbyStatusUpdate ignores its context and performs a
+// blocking write, so without this a peer that stops reading (half-open TCP,
+// full server receive buffer) would block the caller forever.
+func sendStandbyStatusUpdateWithDeadline(ctx context.Context, conn *pgconn.PgConn, ssu pglogrepl.StandbyStatusUpdate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		netConn := conn.Conn()
+		if err := netConn.SetWriteDeadline(deadline); err != nil {
+			return fmt.Errorf("set standby status write deadline: %w", err)
+		}
+		// Clear it so later protocol writes are not cut short; send and
+		// receive run on the same goroutine, so nothing else races this.
+		defer func() { _ = netConn.SetWriteDeadline(time.Time{}) }()
+	}
+	return pglogrepl.SendStandbyStatusUpdate(ctx, conn, ssu)
+}
+
 var startReplication = pglogrepl.StartReplication
 var receiveReplicationMessage = func(ctx context.Context, conn *pgconn.PgConn) (pgproto3.BackendMessage, error) {
 	return conn.ReceiveMessage(ctx)
