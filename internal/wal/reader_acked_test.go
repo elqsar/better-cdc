@@ -54,7 +54,7 @@ func TestPGReader_sendStandbyStatus_UsesAckedLSN(t *testing.T) {
 	}
 	defer func() { sendStandbyStatusUpdate = orig }()
 
-	if err := r.sendStandbyStatus(context.Background(), false); err != nil {
+	if err := r.sendStandbyStatus(context.Background(), false, false); err != nil {
 		t.Fatalf("sendStandbyStatus: %v", err)
 	}
 	if called != 1 {
@@ -84,14 +84,14 @@ func TestPGReader_sendStandbyStatus_ReplyRequestedSendsEvenWhenZero(t *testing.T
 	}
 	defer func() { sendStandbyStatusUpdate = orig }()
 
-	if err := r.sendStandbyStatus(context.Background(), false); err != nil {
+	if err := r.sendStandbyStatus(context.Background(), false, false); err != nil {
 		t.Fatalf("sendStandbyStatus: %v", err)
 	}
 	if called != 0 {
 		t.Fatalf("expected 0 calls, got %d", called)
 	}
 
-	if err := r.sendStandbyStatus(context.Background(), true); err != nil {
+	if err := r.sendStandbyStatus(context.Background(), true, true); err != nil {
 		t.Fatalf("sendStandbyStatus: %v", err)
 	}
 	if called != 1 {
@@ -348,6 +348,7 @@ func TestPGReader_LoopPGOutput_LogsAndContinuesWhenIdleStandbyStatusFails(t *tes
 		}
 	}
 
+	beforeErrs := r.promMetrics.ReplicationErrors.Value()
 	lastLSN, err := r.loopPGOutput(ctx, 0, make(chan *parser.RawMessage))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context canceled, got %v", err)
@@ -358,8 +359,8 @@ func TestPGReader_LoopPGOutput_LogsAndContinuesWhenIdleStandbyStatusFails(t *tes
 	if calls != 2 {
 		t.Fatalf("expected loop to continue after timeout send failure, got %d receive calls", calls)
 	}
-	if r.errs.Value() != 1 {
-		t.Fatalf("expected replication error counter to be 1, got %d", r.errs.Value())
+	if got := r.promMetrics.ReplicationErrors.Value() - beforeErrs; got != 1 {
+		t.Fatalf("expected replication error counter delta 1, got %v", got)
 	}
 	if logs.Len() != 1 {
 		t.Fatalf("expected 1 warning log, got %d", logs.Len())
@@ -393,4 +394,102 @@ func stubReplicationTimeoutHooks(t *testing.T, timeout time.Duration) (restoreRe
 		func() {
 			replicationStandbyTimeoutNanos.Store(int64(origTimeout))
 		}
+}
+
+func TestPGReader_KeepaliveReplyDoesNotEchoReplyRequestedAndHasDeadline(t *testing.T) {
+	restoreReceive, restoreSend, restoreTimeoutCheck, restoreTimeout := stubReplicationTimeoutHooks(t, time.Hour)
+	defer restoreReceive()
+	defer restoreSend()
+	defer restoreTimeoutCheck()
+	defer restoreTimeout()
+
+	r := NewPGReader(SlotConfig{}, 0, zap.NewNop())
+	r.conn = &pgconn.PgConn{}
+
+	var (
+		got        pglogrepl.StandbyStatusUpdate
+		hasDeadl   bool
+		sendCalled int
+	)
+	sendStandbyStatusUpdate = func(ctx context.Context, conn *pgconn.PgConn, s pglogrepl.StandbyStatusUpdate) error {
+		sendCalled++
+		got = s
+		_, hasDeadl = ctx.Deadline()
+		return nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Construct PrimaryKeepaliveMessage with ReplyRequested=1: 'k' + 8B WALEnd + 8B ServerTime + 1B ReplyRequested
+	pkm := make([]byte, 1+8+8+1)
+	pkm[0] = pglogrepl.PrimaryKeepaliveMessageByteID
+	pkm[17] = 1
+
+	calls := 0
+	receiveReplicationMessage = func(ctx context.Context, conn *pgconn.PgConn) (pgproto3.BackendMessage, error) {
+		calls++
+		if calls == 1 {
+			return &pgproto3.CopyData{Data: pkm}, nil
+		}
+		cancel()
+		return nil, context.Canceled
+	}
+
+	_, err := r.loopPGOutput(ctx, 0, make(chan *parser.RawMessage))
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context canceled, got %v", err)
+	}
+	if sendCalled != 1 {
+		t.Fatalf("expected 1 standby reply when server requested reply (even at LSN 0), got %d", sendCalled)
+	}
+	if got.ReplyRequested {
+		t.Fatal("must not echo ReplyRequested=true back to PostgreSQL")
+	}
+	if !hasDeadl {
+		t.Fatal("expected standby status write context to carry a deadline")
+	}
+}
+
+func TestPGReader_HandleStandbyTimeoutRequestsKeepaliveWhenAging(t *testing.T) {
+	origSend := sendStandbyStatusUpdate
+	defer func() { sendStandbyStatusUpdate = origSend }()
+
+	var got pglogrepl.StandbyStatusUpdate
+	var called int
+	sendStandbyStatusUpdate = func(ctx context.Context, conn *pgconn.PgConn, s pglogrepl.StandbyStatusUpdate) error {
+		called++
+		got = s
+		return nil
+	}
+
+	r := NewPGReader(SlotConfig{}, 0, zap.NewNop())
+	r.conn = &pgconn.PgConn{}
+	r.setAckedLSN(pglogrepl.LSN(0x42))
+	// Simulate 50 seconds since last receive/ack (> 45s half-threshold).
+	r.lastAcked.Store(time.Now().Unix() - 50)
+
+	r.handleStandbyTimeout(context.Background(), time.Second)
+	if called != 1 {
+		t.Fatalf("expected 1 status update, got %d", called)
+	}
+	if !got.ReplyRequested {
+		t.Fatal("expected idle timeout to request server keepalive when progress is aging")
+	}
+}
+
+func TestJoinPublicationsQuotesIdentifiers(t *testing.T) {
+	tests := []struct {
+		pubs []string
+		want string
+	}{
+		{[]string{"better_cdc_pub"}, `"better_cdc_pub"`},
+		{[]string{"MyPub", "pub,with,comma"}, `"MyPub","pub,with,comma"`},
+		{[]string{`pub"quote`, `pub'single`}, `"pub""quote","pub''single"`},
+	}
+	for _, tt := range tests {
+		if got := joinPublications(tt.pubs); got != tt.want {
+			t.Errorf("joinPublications(%v) = %q, want %q", tt.pubs, got, tt.want)
+		}
+	}
 }

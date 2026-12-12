@@ -329,3 +329,79 @@ func TestDLQNamesDerivedFromStreamName(t *testing.T) {
 		t.Fatalf("DLQ names not derived from STREAM_NAME: %q %q", cfg.DLQStream, cfg.DLQBucket)
 	}
 }
+
+func TestLoad_KeywordValueDSNExtractsDBNameWithoutLeakingSecrets(t *testing.T) {
+	t.Setenv("DATABASE_URL", "host=db.example port=5432 user=cdc password=supersecret dbname=orders sslmode=verify-full")
+
+	cfg := loadConfig(t)
+	if cfg.Database != "orders" {
+		t.Fatalf("expected database %q, got %q", "orders", cfg.Database)
+	}
+}
+
+func TestLoad_KeywordValueDSNWithoutDBNameKeepsDefault(t *testing.T) {
+	t.Setenv("DATABASE_URL", "host=db.example user=cdc password=supersecret")
+
+	cfg := loadConfig(t)
+	if cfg.Database != "postgres" {
+		t.Fatalf("expected default database %q, got %q", "postgres", cfg.Database)
+	}
+}
+
+func TestLoad_KeywordValueDSNQuotedDBNameAndQueryParam(t *testing.T) {
+	t.Run("quoted keyword value", func(t *testing.T) {
+		t.Setenv("DATABASE_URL", "host=db.example dbname='my app' password=secret")
+		cfg := loadConfig(t)
+		if cfg.Database != "my app" {
+			t.Fatalf("expected database %q, got %q", "my app", cfg.Database)
+		}
+	})
+	t.Run("url query param", func(t *testing.T) {
+		t.Setenv("DATABASE_URL", "postgresql://user:secret@db.example:5432?dbname=querydb")
+		cfg := loadConfig(t)
+		if cfg.Database != "querydb" {
+			t.Fatalf("expected database %q, got %q", "querydb", cfg.Database)
+		}
+	})
+}
+
+func TestLoad_EmptyNATSURLClearsDefaultForNoopPublisher(t *testing.T) {
+	t.Setenv("NATS_URL", "")
+	t.Setenv("ALLOW_NOOP_PUBLISHER", "true")
+
+	cfg := loadConfig(t)
+	if len(cfg.NATSURLs) != 0 {
+		t.Fatalf("expected empty NATSURLs when NATS_URL is explicitly empty, got %v", cfg.NATSURLs)
+	}
+	if !cfg.AllowNoopPublisher {
+		t.Fatal("expected AllowNoopPublisher to be true")
+	}
+}
+
+func TestConfigValidate_RejectsInvalidSlotName(t *testing.T) {
+	for _, bad := range []string{"MySlot", "slot-name", "slot; DROP TABLE x", "a b"} {
+		cfg := DefaultConfig()
+		cfg.SlotName = bad
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected slot name %q to be rejected", bad)
+		}
+	}
+}
+
+func TestConfigValidate_RejectsDLQBucketStreamCollision(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.PublishFailurePolicy = "dlq"
+	cfg.StreamName = "OBJ_RECOVERY"
+	cfg.DLQBucket = "RECOVERY"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected collision between StreamName and OBJ_<DLQBucket> to be rejected")
+	}
+
+	cfg = DefaultConfig()
+	cfg.PublishFailurePolicy = "dlq"
+	cfg.DLQStream = "OBJ_RECOVERY"
+	cfg.DLQBucket = "RECOVERY"
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected collision between DLQStream and OBJ_<DLQBucket> to be rejected")
+	}
+}

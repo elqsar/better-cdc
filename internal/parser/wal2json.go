@@ -80,6 +80,9 @@ func (p *Wal2JSONParser) Parse(ctx context.Context, stream <-chan *RawMessage) (
 					continue
 				}
 				if msg.Plugin != PluginWal2JSON && msg.Plugin != "" {
+					if msg.ReleaseBytes != nil {
+						msg.ReleaseBytes()
+					}
 					continue
 				}
 				events, err := decodeWal2JSON(uint64(msg.WALStart), msg.Data, p.tableFilter)
@@ -134,7 +137,9 @@ func (p *Wal2JSONParser) Parse(ctx context.Context, stream <-chan *RawMessage) (
 					release, err := bytesBudget.Acquire(ctx, n)
 					if err != nil {
 						model.ReleaseWALEvent(evt)
-						p.setFatalError(err)
+						if ctx.Err() == nil {
+							p.setFatalError(err)
+						}
 						return
 					}
 					evt.ReleaseBytes = release
@@ -253,15 +258,13 @@ type pgTime struct {
 
 func (t *pgTime) UnmarshalJSON(data []byte) error {
 	// Handle JSON null (unquoted)
-	if string(data) == "null" {
+	if bytes.Equal(data, []byte("null")) {
 		return nil
 	}
-	// Remove quotes from JSON string value
-	s := string(data)
-	if len(s) < 2 {
-		return nil
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return fmt.Errorf("timestamp must be a JSON string: %w", err)
 	}
-	s = s[1 : len(s)-1]
 	if s == "" || s == "null" {
 		return nil
 	}

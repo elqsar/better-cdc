@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pglogrepl"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgproto3"
 
@@ -22,7 +23,11 @@ import (
 	"go.uber.org/zap"
 )
 
-const maxBackoff = 30 * time.Second
+const (
+	maxBackoff                       = 30 * time.Second
+	standbyWriteTimeout              = 5 * time.Second
+	replicationStaleThresholdSeconds = 90
+)
 
 var replicationStandbyTimeoutNanos atomic.Int64
 
@@ -56,7 +61,28 @@ type ErrorReporter interface {
 	Err() error
 }
 
-var sendStandbyStatusUpdate = pglogrepl.SendStandbyStatusUpdate
+var sendStandbyStatusUpdate = sendStandbyStatusUpdateWithDeadline
+
+// sendStandbyStatusUpdateWithDeadline enforces ctx's deadline on the socket
+// write. pglogrepl.SendStandbyStatusUpdate ignores its context and performs a
+// blocking write, so without this a peer that stops reading (half-open TCP,
+// full server receive buffer) would block the caller forever.
+func sendStandbyStatusUpdateWithDeadline(ctx context.Context, conn *pgconn.PgConn, ssu pglogrepl.StandbyStatusUpdate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		netConn := conn.Conn()
+		if err := netConn.SetWriteDeadline(deadline); err != nil {
+			return fmt.Errorf("set standby status write deadline: %w", err)
+		}
+		// Clear it so later protocol writes are not cut short; send and
+		// receive run on the same goroutine, so nothing else races this.
+		defer func() { _ = netConn.SetWriteDeadline(time.Time{}) }()
+	}
+	return pglogrepl.SendStandbyStatusUpdate(ctx, conn, ssu)
+}
+
 var startReplication = pglogrepl.StartReplication
 var receiveReplicationMessage = func(ctx context.Context, conn *pgconn.PgConn) (pgproto3.BackendMessage, error) {
 	return conn.ReceiveMessage(ctx)
@@ -93,7 +119,6 @@ type SlotConfig struct {
 type PGReader struct {
 	slot        SlotConfig
 	conn        *pgconn.PgConn
-	errs        *metrics.Counter
 	logger      *zap.Logger
 	bufferSize  int // Output channel buffer size for throughput optimization
 	promMetrics *metrics.Metrics
@@ -127,7 +152,6 @@ func NewPGReader(slot SlotConfig, bufferSize int, logger *zap.Logger) *PGReader 
 	return &PGReader{
 		rawBudget:   budget.New(limit),
 		slot:        slot,
-		errs:        metrics.NewCounter("replication_errors"),
 		logger:      logger,
 		bufferSize:  bufferSize,
 		promMetrics: metrics.GlobalMetrics,
@@ -228,7 +252,7 @@ func (r *PGReader) Stop(ctx context.Context) error {
 	// ReadWAL was never called, so no other goroutine touches conn.
 	if r.conn != nil {
 		r.logger.Info("stopping replication connection")
-		if err := r.sendStandbyStatus(finalCtx, true); err != nil {
+		if err := r.sendStandbyStatus(finalCtx, true, true); err != nil {
 			r.logger.Warn("final standby status failed", zap.Error(err))
 		}
 	}
@@ -390,7 +414,6 @@ func (r *PGReader) loopMessages(ctx context.Context, plugin parser.Plugin, out c
 			case pglogrepl.XLogDataByteID:
 				xld, err := pglogrepl.ParseXLogData(m.Data[1:])
 				if err != nil {
-					r.errs.Inc()
 					r.promMetrics.ReplicationErrors.Inc()
 					return r.currentAckedLSN(), fatalReplicationError{fmt.Errorf("parse xlog data: %w", err)}
 				}
@@ -424,8 +447,7 @@ func (r *PGReader) loopMessages(ctx context.Context, plugin parser.Plugin, out c
 				}
 				if time.Now().After(standbyDeadline) {
 					standbyDeadline = time.Now().Add(standbyTimeout)
-					if err := r.sendStandbyStatus(ctx, false); err != nil {
-						r.errs.Inc()
+					if err := r.sendStandbyStatus(ctx, false, false); err != nil {
 						r.promMetrics.ReplicationErrors.Inc()
 						r.logger.Warn("send standby status failed", zap.Error(err))
 					}
@@ -433,15 +455,13 @@ func (r *PGReader) loopMessages(ctx context.Context, plugin parser.Plugin, out c
 			case pglogrepl.PrimaryKeepaliveMessageByteID:
 				pkm, err := pglogrepl.ParsePrimaryKeepaliveMessage(m.Data[1:])
 				if err != nil {
-					r.errs.Inc()
 					r.promMetrics.ReplicationErrors.Inc()
 					return r.currentAckedLSN(), fatalReplicationError{fmt.Errorf("parse keepalive: %w", err)}
 				}
 				r.lastReceived.Store(time.Now().Unix())
 				if pkm.ReplyRequested || time.Now().After(standbyDeadline) {
 					standbyDeadline = time.Now().Add(standbyTimeout)
-					if err := r.sendStandbyStatus(ctx, pkm.ReplyRequested); err != nil {
-						r.errs.Inc()
+					if err := r.sendStandbyStatus(ctx, pkm.ReplyRequested, false); err != nil {
 						r.promMetrics.ReplicationErrors.Inc()
 						r.logger.Warn("send standby status failed", zap.Error(err))
 					}
@@ -472,7 +492,7 @@ func (r *PGReader) cleanupConnection() {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	r.logger.Info("stopping replication connection")
-	if err := r.sendStandbyStatus(ctx, true); err != nil {
+	if err := r.sendStandbyStatus(ctx, true, true); err != nil {
 		r.logger.Warn("final standby status failed", zap.Error(err))
 	}
 	_ = r.resetConnection(ctx)
@@ -495,8 +515,12 @@ func (r *PGReader) standbyTimeout() time.Duration {
 }
 
 func (r *PGReader) handleStandbyTimeout(ctx context.Context, standbyTimeout time.Duration) time.Time {
-	if err := r.sendStandbyStatus(ctx, false); err != nil {
-		r.errs.Inc()
+	// Proactively request a keepalive reply once progress is halfway to the
+	// staleness threshold so idle databases with disabled/long wal_sender_timeout
+	// still prove liveness before Ready() fails.
+	last := max(r.lastReceived.Load(), r.lastAcked.Load())
+	requestReply := last > 0 && time.Now().Unix()-last >= replicationStaleThresholdSeconds/2
+	if err := r.sendStandbyStatus(ctx, false, requestReply); err != nil {
 		r.promMetrics.ReplicationErrors.Inc()
 		r.logger.Warn("send standby status failed", zap.Error(err))
 	}
@@ -566,12 +590,14 @@ func withJitter(base time.Duration) time.Duration {
 	return base + extra
 }
 
-func (r *PGReader) sendStandbyStatus(ctx context.Context, requestReply bool) error {
+func (r *PGReader) sendStandbyStatus(ctx context.Context, forceSend, requestReply bool) error {
 	lsn := r.currentAckedLSN()
-	if lsn == 0 && !requestReply {
+	if lsn == 0 && !forceSend && !requestReply {
 		return nil
 	}
-	return sendStandbyStatusUpdate(ctx, r.conn, pglogrepl.StandbyStatusUpdate{
+	writeCtx, cancel := context.WithTimeout(ctx, standbyWriteTimeout)
+	defer cancel()
+	return sendStandbyStatusUpdate(writeCtx, r.conn, pglogrepl.StandbyStatusUpdate{
 		WALWritePosition: lsn,
 		WALFlushPosition: lsn,
 		WALApplyPosition: lsn,
@@ -580,7 +606,11 @@ func (r *PGReader) sendStandbyStatus(ctx context.Context, requestReply bool) err
 }
 
 func joinPublications(pubs []string) string {
-	return strings.ReplaceAll(strings.Join(pubs, ","), "'", "''")
+	quoted := make([]string, len(pubs))
+	for i, pub := range pubs {
+		quoted[i] = pgx.Identifier{pub}.Sanitize()
+	}
+	return strings.ReplaceAll(strings.Join(quoted, ","), "'", "''")
 }
 
 func (r *PGReader) SetAckedPosition(pos model.WALPosition) error {
@@ -632,7 +662,7 @@ func (r *PGReader) Ready(context.Context) error {
 	if err := r.Err(); err != nil {
 		return err
 	}
-	if last := max(r.lastReceived.Load(), r.lastAcked.Load()); last > 0 && time.Now().Unix()-last > 90 {
+	if last := max(r.lastReceived.Load(), r.lastAcked.Load()); last > 0 && time.Now().Unix()-last > replicationStaleThresholdSeconds {
 		return fmt.Errorf("replication progress is stale")
 	}
 	if !r.active.Load() {

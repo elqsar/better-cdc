@@ -181,6 +181,9 @@ func (c Config) Validate() error {
 	if c.Database == "" || c.SlotName == "" {
 		return fmt.Errorf("source database and slot must not be empty")
 	}
+	if !isValidSlotName(c.SlotName) {
+		return fmt.Errorf("CDC_SLOT_NAME must contain only lowercase ASCII letters, digits, and underscores (1-63 characters)")
+	}
 	if (c.Plugin == "pgoutput" || c.Plugin == "") && len(c.Publications) == 0 {
 		return fmt.Errorf("pgoutput requires a publication")
 	}
@@ -197,8 +200,16 @@ func (c Config) Validate() error {
 		if c.DLQTimeout <= 0 {
 			return fmt.Errorf("DLQ_TIMEOUT must be > 0")
 		}
-		if c.DLQStream == c.StreamName {
+		liveStream := c.StreamName
+		if liveStream == "" {
+			liveStream = "CDC"
+		}
+		if c.DLQStream == liveStream {
 			return fmt.Errorf("DLQ index requires a separate stream")
+		}
+		bucketStream := "OBJ_" + c.DLQBucket
+		if bucketStream == liveStream || bucketStream == c.DLQStream {
+			return fmt.Errorf("DLQ bucket backing stream %q must not collide with live or DLQ stream", bucketStream)
 		}
 		if strings.ContainsAny(c.DLQSubjectPrefix, "* >\t\r\n") || strings.HasPrefix(c.DLQSubjectPrefix, ".") || strings.HasSuffix(c.DLQSubjectPrefix, ".") || strings.Contains(c.DLQSubjectPrefix, "..") {
 			return fmt.Errorf("invalid DLQ subject prefix")
@@ -228,6 +239,19 @@ func effectiveStreamSubjects(subjects []string) []string {
 		return []string{"cdc.>"}
 	}
 	return subjects
+}
+
+func isValidSlotName(name string) bool {
+	if len(name) == 0 || len(name) > 63 {
+		return false
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func subjectPatternsOverlap(a, b []string) bool {

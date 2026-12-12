@@ -110,10 +110,28 @@ func (e *Engine) Run(ctx context.Context, start model.WALPosition) error {
 	if err := e.reader.Start(ctx); err != nil {
 		return fmt.Errorf("start reader: %w", err)
 	}
+	var parsedStream <-chan *model.WALEvent
 	defer func() {
-		stopCtx, cancel := context.WithTimeout(context.Background(), e.shutdownTimeout())
-		defer cancel()
+		// Cancel the reader/parser session before stopping the reader and wait
+		// for parsedStream to close so parser cleanup (including removing active
+		// spill files) finishes before Run returns and any spill lock is released.
+		cancel()
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), e.shutdownTimeout())
+		defer stopCancel()
 		_ = e.reader.Stop(stopCtx)
+		if parsedStream != nil {
+			for {
+				select {
+				case evt, ok := <-parsedStream:
+					if !ok {
+						return
+					}
+					model.ReleaseWALEvent(evt)
+				case <-stopCtx.Done():
+					return
+				}
+			}
+		}
 	}()
 
 	rawStream, err := e.reader.ReadWAL(sessionCtx, start)
@@ -121,7 +139,7 @@ func (e *Engine) Run(ctx context.Context, start model.WALPosition) error {
 		return fmt.Errorf("read wal: %w", err)
 	}
 
-	parsedStream, err := e.parser.Parse(sessionCtx, rawStream)
+	parsedStream, err = e.parser.Parse(sessionCtx, rawStream)
 	if err != nil {
 		return fmt.Errorf("parse wal: %w", err)
 	}
@@ -145,7 +163,7 @@ func (e *Engine) runBatched(ctx context.Context, stream <-chan *model.WALEvent) 
 		if e.unsafeUnorderedAsyncPublish {
 			e.logger.Warn("batch publisher detected, using unsafe unordered async batch publishing")
 		} else {
-			e.logger.Info("batch publisher detected, using ordered batch publishing")
+			e.logger.Info("batch publisher detected, using ordered synchronous publishing")
 		}
 	}
 
@@ -159,8 +177,10 @@ func (e *Engine) runBatched(ctx context.Context, stream <-chan *model.WALEvent) 
 		last := batch[len(batch)-1]
 
 		var err error
-		if hasBatch {
+		if hasBatch && e.unsafeUnorderedAsyncPublish {
 			err = e.flushWithBatchPublish(flushCtx, batch, last, batchPub)
+		} else if hasBatch {
+			err = e.flushOrderedSync(flushCtx, batch, last)
 		} else {
 			err = e.flushSequential(flushCtx, batch, last)
 		}
@@ -394,10 +414,10 @@ func (e *Engine) flushWithBatchPublish(ctx context.Context, batch []*model.WALEv
 	// Phase 2 & 3: Publish with retry logic for transient failures
 	result, err := e.publishWithRetry(ctx, batchPub, items)
 
-	// Record metrics for what succeeded (even on partial failure)
-	if result.Succeeded > 0 {
-		e.eventsProcessed.Add(uint64(result.Succeeded))
-		e.promMetrics.EventsTotal.Add(uint64(result.Succeeded))
+	// Record metrics for live-published events (excluding quarantined/skipped items)
+	if published := result.Succeeded - result.Quarantined; published > 0 {
+		e.eventsProcessed.Add(uint64(published))
+		e.promMetrics.EventsTotal.Add(uint64(published))
 	}
 	batchLatencyUs := uint64(time.Since(batchStart).Microseconds())
 	e.promMetrics.BatchesPublished.Inc()
@@ -456,6 +476,7 @@ func (e *Engine) publishWithRetry(ctx context.Context, batchPub publisher.BatchP
 func (e *Engine) publishOrderedWithRetry(ctx context.Context, batchPub publisher.BatchPublisher, items []publisher.PublishItem) (*publisher.BatchResult, error) {
 	timeout := e.publishTimeout()
 	succeeded := make([]bool, len(items))
+	var quarantined int
 
 	for idx, item := range items {
 		var lastError error
@@ -474,7 +495,9 @@ func (e *Engine) publishOrderedWithRetry(ctx context.Context, batchPub publisher
 
 				select {
 				case <-ctx.Done():
-					return e.buildFinalResult(items, succeeded, lastError), ctx.Err()
+					res := e.buildFinalResult(items, succeeded, lastError)
+					res.Quarantined = quarantined
+					return res, ctx.Err()
 				case <-time.After(backoff):
 				}
 			}
@@ -482,7 +505,9 @@ func (e *Engine) publishOrderedWithRetry(ctx context.Context, batchPub publisher
 			pending, err := batchPub.PublishBatchAsync(ctx, pubItems)
 			if err != nil {
 				if ctx.Err() != nil {
-					return e.buildFinalResult(items, succeeded, err), ctx.Err()
+					res := e.buildFinalResult(items, succeeded, err)
+					res.Quarantined = quarantined
+					return res, ctx.Err()
 				}
 				lastError = err
 				if publisher.IsPermanentPublishError(lastError) {
@@ -498,7 +523,9 @@ func (e *Engine) publishOrderedWithRetry(ctx context.Context, batchPub publisher
 				if len(pending) > 0 && pending[0].IsAcked() {
 					succeeded[idx] = true
 				}
-				return e.buildFinalResult(items, succeeded, ctx.Err()), ctx.Err()
+				res := e.buildFinalResult(items, succeeded, ctx.Err())
+				res.Quarantined = quarantined
+				return res, ctx.Err()
 			}
 
 			if len(pending) > 0 && pending[0].IsAcked() {
@@ -530,16 +557,21 @@ func (e *Engine) publishOrderedWithRetry(ctx context.Context, batchPub publisher
 			if permanent && e.quarantinesPoison() {
 				if qErr := e.quarantine(ctx, deadLetterRecordFromItem(item, lastError)); qErr == nil {
 					succeeded[idx] = true
+					quarantined++
 					continue
 				} else {
 					lastError = fmt.Errorf("quarantine after permanent failure %v: %w", lastError, qErr)
 				}
 			}
-			return e.buildFinalResult(items, succeeded, lastError), lastError
+			res := e.buildFinalResult(items, succeeded, lastError)
+			res.Quarantined = quarantined
+			return res, lastError
 		}
 	}
 
-	return e.buildFinalResult(items, succeeded, nil), nil
+	res := e.buildFinalResult(items, succeeded, nil)
+	res.Quarantined = quarantined
+	return res, nil
 }
 
 // publishUnorderedWithRetry retries only failed items with exponential backoff.
@@ -562,6 +594,7 @@ func (e *Engine) publishUnorderedWithRetry(ctx context.Context, batchPub publish
 
 	// Track success status for each original item
 	succeeded := make([]bool, len(items))
+	var quarantined int
 	var lastError error
 
 	for attempt := 0; attempt <= e.maxPublishRetries; attempt++ {
@@ -580,7 +613,9 @@ func (e *Engine) publishUnorderedWithRetry(ctx context.Context, batchPub publish
 
 			select {
 			case <-ctx.Done():
-				return e.buildFinalResult(items, succeeded, lastError), ctx.Err()
+				res := e.buildFinalResult(items, succeeded, lastError)
+				res.Quarantined = quarantined
+				return res, ctx.Err()
 			case <-time.After(backoff):
 			}
 		}
@@ -596,7 +631,9 @@ func (e *Engine) publishUnorderedWithRetry(ctx context.Context, batchPub publish
 		if err != nil {
 			// Context cancelled - don't retry
 			if ctx.Err() != nil {
-				return e.buildFinalResult(items, succeeded, err), ctx.Err()
+				res := e.buildFinalResult(items, succeeded, err)
+				res.Quarantined = quarantined
+				return res, ctx.Err()
 			}
 			lastError = err
 			continue
@@ -613,7 +650,9 @@ func (e *Engine) publishUnorderedWithRetry(ctx context.Context, batchPub publish
 					succeeded[indexed.originalIdx] = true
 				}
 			}
-			return e.buildFinalResult(items, succeeded, ctx.Err()), ctx.Err()
+			res := e.buildFinalResult(items, succeeded, ctx.Err())
+			res.Quarantined = quarantined
+			return res, ctx.Err()
 		}
 
 		// Track successes and collect failures for next retry
@@ -633,12 +672,17 @@ func (e *Engine) publishUnorderedWithRetry(ctx context.Context, batchPub publish
 				if e.quarantinesPoison() {
 					if qErr := e.quarantine(ctx, deadLetterRecordFromItem(indexed.item, pErr)); qErr != nil {
 						qErr = fmt.Errorf("quarantine after permanent failure %v: %w", pErr, qErr)
-						return e.buildFinalResult(items, succeeded, qErr), qErr
+						res := e.buildFinalResult(items, succeeded, qErr)
+						res.Quarantined = quarantined
+						return res, qErr
 					}
 					succeeded[indexed.originalIdx] = true
+					quarantined++
 					continue
 				}
-				return e.buildFinalResult(items, succeeded, pErr), pErr
+				res := e.buildFinalResult(items, succeeded, pErr)
+				res.Quarantined = quarantined
+				return res, pErr
 			}
 			failedItems = append(failedItems, indexed)
 			if pErr != nil && lastError == nil {
@@ -648,7 +692,9 @@ func (e *Engine) publishUnorderedWithRetry(ctx context.Context, batchPub publish
 
 		// All succeeded
 		if len(failedItems) == 0 {
-			return e.buildFinalResult(items, succeeded, nil), nil
+			res := e.buildFinalResult(items, succeeded, nil)
+			res.Quarantined = quarantined
+			return res, nil
 		}
 
 		// Update error from result if we don't have one yet
@@ -666,7 +712,9 @@ func (e *Engine) publishUnorderedWithRetry(ctx context.Context, batchPub publish
 	}
 
 	// Exhausted retries - return final state
-	return e.buildFinalResult(items, succeeded, lastError), lastError
+	res := e.buildFinalResult(items, succeeded, lastError)
+	res.Quarantined = quarantined
+	return res, lastError
 }
 
 // buildFinalResult constructs a BatchResult from the success tracking array.
@@ -691,11 +739,152 @@ func (e *Engine) buildFinalResult(items []publisher.PublishItem, succeeded []boo
 
 // calculateBackoff returns the backoff duration for a given retry attempt.
 func (e *Engine) calculateBackoff(attempt int) time.Duration {
-	backoff := baseRetryBackoff * time.Duration(1<<(attempt-1))
+	if attempt <= 1 {
+		return baseRetryBackoff
+	}
+	shift := attempt - 1
+	if shift > 3 { // 1<<3 = 8s == maxRetryBackoff; cap before shifting to prevent int64 overflow
+		return maxRetryBackoff
+	}
+	backoff := baseRetryBackoff * time.Duration(1<<shift)
 	if backoff > maxRetryBackoff {
 		backoff = maxRetryBackoff
 	}
 	return backoff
+}
+
+// flushOrderedSync publishes items one by one synchronously on the current
+// goroutine, waiting for each ack before submitting the next. This avoids
+// spawning per-event ack goroutines and extra timers in the default ordered
+// JetStream mode while preserving exact retry, quarantine, and metrics behavior.
+func (e *Engine) flushOrderedSync(ctx context.Context, batch []*model.WALEvent, last *model.WALEvent) error {
+	batchStart := time.Now()
+
+	items := make([]publisher.PublishItem, 0, len(batch))
+	for _, evt := range batch {
+		if evt.Begin || evt.Commit {
+			continue
+		}
+		item, skip, err := e.prepareItem(ctx, evt)
+		if err != nil {
+			return err
+		}
+		if skip {
+			continue
+		}
+		items = append(items, item)
+	}
+
+	if len(items) == 0 {
+		if last.Commit {
+			cpPos := checkpointPositionForCommit(last)
+			if err := e.checkpointer.MaybeFlush(ctx, cpPos, true, time.Now()); err != nil {
+				return fmt.Errorf("checkpoint: %w", err)
+			}
+			e.maybeAcknowledgeCheckpoint()
+			e.logger.Debug("checkpointed lsn", zap.String("lsn", cpPos.LSN))
+		}
+		return nil
+	}
+
+	var publishedCount, handledCount int
+	var failErr error
+
+	for idx, item := range items {
+		var lastErr error
+		var permanent bool
+		var acked bool
+
+		for attempt := 0; attempt <= e.maxPublishRetries; attempt++ {
+			if attempt > 0 {
+				backoff := e.calculateBackoff(attempt)
+				e.promMetrics.PublishRetries.Inc()
+				e.logger.Warn("retrying failed publish",
+					zap.Int("attempt", attempt),
+					zap.Int("item_index", idx),
+					zap.String("subject", item.Subject),
+					zap.Duration("backoff", backoff))
+
+				select {
+				case <-ctx.Done():
+					failErr = ctx.Err()
+					goto done
+				case <-time.After(backoff):
+				}
+			}
+
+			err := e.publisher.Publish(ctx, item.Subject, item.Data, item.EventID)
+			if err == nil {
+				acked = true
+				publishedCount++
+				handledCount++
+				break
+			}
+			if ctx.Err() != nil {
+				failErr = ctx.Err()
+				goto done
+			}
+			lastErr = err
+			if publisher.IsPermanentPublishError(err) {
+				permanent = true
+				break
+			}
+		}
+
+		if !acked {
+			if permanent && e.quarantinesPoison() {
+				if qErr := e.quarantine(ctx, deadLetterRecordFromItem(item, lastErr)); qErr == nil {
+					handledCount++
+					continue
+				} else {
+					lastErr = fmt.Errorf("quarantine after permanent failure %v: %w", lastErr, qErr)
+				}
+			}
+			failErr = lastErr
+			break
+		}
+	}
+
+done:
+	if publishedCount > 0 {
+		e.eventsProcessed.Add(uint64(publishedCount))
+		e.promMetrics.EventsTotal.Add(uint64(publishedCount))
+	}
+	batchLatencyUs := uint64(time.Since(batchStart).Microseconds())
+	e.promMetrics.BatchesPublished.Inc()
+	e.promMetrics.BatchLatency.Observe(batchLatencyUs)
+	e.promMetrics.EventsPerSecond.Set(int64(e.eventsProcessed.Rate()))
+
+	if failErr != nil {
+		if handledCount > 0 && handledCount < len(items) {
+			e.promMetrics.PartialBatchFailures.Inc()
+			e.logger.Warn("partial batch success after retries - checkpoint not advanced",
+				zap.Int("succeeded", handledCount),
+				zap.Int("failed", len(items)-handledCount),
+				zap.Int("total", len(items)),
+				zap.Error(failErr))
+			return fmt.Errorf("partial batch failure: %d/%d succeeded: %w", handledCount, len(items), failErr)
+		}
+		e.logger.Error("batch ack failures after retries",
+			zap.Error(failErr),
+			zap.Int("succeeded", handledCount),
+			zap.Int("total", len(items)))
+		return fmt.Errorf("batch ack: %w", failErr)
+	}
+
+	e.logger.Debug("batch published",
+		zap.Int("count", len(items)),
+		zap.Int("acked", handledCount))
+
+	if last.Commit {
+		cpPos := checkpointPositionForCommit(last)
+		if err := e.checkpointer.MaybeFlush(ctx, cpPos, true, time.Now()); err != nil {
+			return fmt.Errorf("checkpoint: %w", err)
+		}
+		e.maybeAcknowledgeCheckpoint()
+		e.logger.Debug("checkpointed lsn", zap.String("lsn", cpPos.LSN))
+	}
+	return nil
 }
 
 // flushSequential is the original sequential publish logic (fallback).

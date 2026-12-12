@@ -4,11 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"better-cdc/internal/model"
 
 	"github.com/jackc/pgx/v5/pgconn"
 )
+
+const slotLoadTimeout = 10 * time.Second
 
 var ErrSlotNotFound = errors.New("replication slot not found")
 
@@ -28,14 +31,21 @@ func NewSlotStore(databaseURL, slotName string) *SlotStore {
 }
 
 func (s *SlotStore) Load(ctx context.Context) (model.WALPosition, error) {
-	conn, err := pgconn.Connect(ctx, s.databaseURL)
+	loadCtx, cancel := context.WithTimeout(ctx, slotLoadTimeout)
+	defer cancel()
+
+	conn, err := pgconn.Connect(loadCtx, s.databaseURL)
 	if err != nil {
 		return model.WALPosition{}, fmt.Errorf("slot store connect: %w", err)
 	}
-	defer conn.Close(ctx) //nolint:errcheck
+	defer func() {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), time.Second)
+		defer closeCancel()
+		_ = conn.Close(closeCtx)
+	}()
 
 	result := conn.ExecParams(
-		ctx,
+		loadCtx,
 		"SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
 		[][]byte{[]byte(s.slotName)},
 		nil, // paramOIDs

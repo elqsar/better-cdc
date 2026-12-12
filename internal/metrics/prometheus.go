@@ -1,6 +1,8 @@
 package metrics
 
 import (
+	"sync/atomic"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 )
@@ -10,6 +12,7 @@ const namespace = "cdc"
 // PrometheusCounter wraps prometheus.Counter with the same interface as Counter.
 type PrometheusCounter struct {
 	counter prometheus.Counter
+	val     atomic.Uint64
 }
 
 // NewPrometheusCounter creates a new Prometheus counter with the given name and help text.
@@ -25,11 +28,18 @@ func NewPrometheusCounter(subsystem, name, help string) *PrometheusCounter {
 }
 
 func (c *PrometheusCounter) Inc() {
+	c.val.Add(1)
 	c.counter.Inc()
 }
 
 func (c *PrometheusCounter) Add(n uint64) {
+	c.val.Add(n)
 	c.counter.Add(float64(n))
+}
+
+// Value returns the counter's exact value (useful in diagnostics and tests).
+func (c *PrometheusCounter) Value() uint64 {
+	return c.val.Load()
 }
 
 // PrometheusGauge wraps prometheus.Gauge with the same interface as Gauge.
@@ -53,17 +63,9 @@ func (g *PrometheusGauge) Set(v int64) {
 	g.gauge.Set(float64(v))
 }
 
-func (g *PrometheusGauge) Get() int64 {
-	// Prometheus gauges don't have a Get method, but we can use Collect
-	// For simplicity, this returns 0 - use Prometheus queries for actual values
-	return 0
-}
-
-// PrometheusHistogram wraps prometheus.Histogram with the same interface as Histogram.
+// PrometheusHistogram wraps prometheus.Histogram.
 type PrometheusHistogram struct {
 	histogram prometheus.Histogram
-	sum       float64 //nolint:unused
-	count     uint64  //nolint:unused
 }
 
 // NewPrometheusHistogram creates a new Prometheus histogram with the given buckets.
@@ -81,18 +83,6 @@ func NewPrometheusHistogram(subsystem, name, help string, buckets []float64) *Pr
 
 func (h *PrometheusHistogram) Observe(value uint64) {
 	h.histogram.Observe(float64(value))
-}
-
-func (h *PrometheusHistogram) Mean() float64 {
-	return 0 // Use Prometheus queries for actual mean
-}
-
-func (h *PrometheusHistogram) Count() uint64 {
-	return 0 // Use Prometheus queries for actual count
-}
-
-func (h *PrometheusHistogram) Sum() uint64 {
-	return 0 // Use Prometheus queries for actual sum
 }
 
 // Metrics is a centralized registry of all CDC metrics.

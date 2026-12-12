@@ -318,3 +318,99 @@ func TestPrepareFailure_ReportsQuarantineError(t *testing.T) {
 		t.Fatalf("quarantine failure hidden: %v", err)
 	}
 }
+
+func TestFlushWithBatchPublish_QuarantinedItemsDoNotInflateEventsTotal(t *testing.T) {
+	mock := newMockBatchPublisher()
+	mock.failureErr = nats.ErrMaxPayload
+	mock.failuresPerAttempt = [][]int{{0}}
+
+	e := newFailurePolicyEngine(mock, FailurePolicyDLQ)
+	e.reader = &mockAcknowledgerReader{}
+	e.transformer = &mockTransformer{}
+	e.checkpointer = checkpoint.NewManager(&mockStore{}, time.Hour, zap.NewNop())
+	e.eventsProcessed = metrics.NewRateCounter("events_per_second")
+
+	beforeTotal := e.promMetrics.EventsTotal.Value()
+	beforeQuarantined := e.promMetrics.EventsQuarantined.Value()
+
+	batch := []*model.WALEvent{
+		{Operation: model.OperationInsert, Schema: "public", Table: "accounts", NewValues: map[string]any{"id": 1}, Position: model.WALPosition{LSN: "0/30"}, LSN: "0/20", TxID: 1},
+		{Commit: true, Position: model.WALPosition{LSN: "0/30"}, LSN: "0/20", TxID: 1},
+	}
+
+	if err := e.flushWithBatchPublish(context.Background(), batch, batch[len(batch)-1], mock); err != nil {
+		t.Fatalf("flushWithBatchPublish: %v", err)
+	}
+	if delta := e.promMetrics.EventsTotal.Value() - beforeTotal; delta != 0 {
+		t.Fatalf("quarantined event should not increment EventsTotal, got delta %v", delta)
+	}
+	if delta := e.promMetrics.EventsQuarantined.Value() - beforeQuarantined; delta != 1 {
+		t.Fatalf("expected EventsQuarantined delta 1, got %v", delta)
+	}
+}
+
+type syncOrderPublisher struct {
+	*mockBatchPublisher
+	failOnCall map[int]error
+	calls      int
+}
+
+func (s *syncOrderPublisher) Publish(ctx context.Context, subject string, data []byte, eventID string) error {
+	if strings.HasPrefix(subject, "cdc.dlq.") {
+		return s.mockBatchPublisher.Publish(ctx, subject, data, eventID)
+	}
+	call := s.calls
+	s.calls++
+	if err := s.failOnCall[call]; err != nil {
+		return err
+	}
+	return s.mockBatchPublisher.Publish(ctx, subject, data, eventID)
+}
+
+func TestFlushOrderedSync_QuarantinesPoisonAndRespectsCancel(t *testing.T) {
+	base := newMockBatchPublisher()
+	pub := &syncOrderPublisher{
+		mockBatchPublisher: base,
+		failOnCall:         map[int]error{0: nats.ErrMaxPayload},
+	}
+	ckpt := checkpoint.NewManager(&mockStore{}, time.Hour, zap.NewNop())
+	e := newFailurePolicyEngine(base, FailurePolicyDLQ)
+	e.publisher = pub
+	e.reader = &mockAcknowledgerReader{}
+	e.transformer = &mockTransformer{}
+	e.checkpointer = ckpt
+	e.eventsProcessed = metrics.NewRateCounter("events_per_second")
+
+	beforeTotal := e.promMetrics.EventsTotal.Value()
+	batch := []*model.WALEvent{
+		{Operation: model.OperationInsert, Schema: "public", Table: "accounts", NewValues: map[string]any{"id": 1}, Position: model.WALPosition{LSN: "0/50"}, LSN: "0/40", TxID: 1},
+		{Operation: model.OperationInsert, Schema: "public", Table: "accounts", NewValues: map[string]any{"id": 2}, Position: model.WALPosition{LSN: "0/50"}, LSN: "0/40", TxID: 1},
+		{Commit: true, Position: model.WALPosition{LSN: "0/50"}, LSN: "0/40", TxID: 1},
+	}
+
+	if err := e.flushOrderedSync(context.Background(), batch, batch[len(batch)-1]); err != nil {
+		t.Fatalf("flushOrderedSync: %v", err)
+	}
+	// Only the 1 live-published item should increment EventsTotal (item 0 was quarantined).
+	if delta := e.promMetrics.EventsTotal.Value() - beforeTotal; delta != 1 {
+		t.Fatalf("expected EventsTotal delta 1, got %v", delta)
+	}
+	if ckpt.LastAcked().LSN != "0/50" {
+		t.Fatalf("expected checkpoint 0/50, got %q", ckpt.LastAcked().LSN)
+	}
+
+	// Context cancellation during publish must return context error without checkpointing.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	pub.failOnCall = map[int]error{pub.calls: context.Canceled}
+	cancelBatch := []*model.WALEvent{
+		{Operation: model.OperationInsert, Schema: "public", Table: "accounts", NewValues: map[string]any{"id": 3}, Position: model.WALPosition{LSN: "0/60"}, LSN: "0/55", TxID: 2},
+		{Commit: true, Position: model.WALPosition{LSN: "0/60"}, LSN: "0/55", TxID: 2},
+	}
+	if err := e.flushOrderedSync(ctx, cancelBatch, cancelBatch[len(cancelBatch)-1]); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+	if ckpt.LastAcked().LSN != "0/50" {
+		t.Fatalf("checkpoint must not advance on canceled flush, got %q", ckpt.LastAcked().LSN)
+	}
+}

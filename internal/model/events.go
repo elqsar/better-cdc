@@ -109,23 +109,13 @@ func ReleaseWALEvent(evt *WALEvent) {
 	evt.TxID = 0
 	evt.SeqInTx = 0
 
-	// Clear maps but keep the underlying storage.
-	// Reinitialize nil maps so the pool invariant (non-nil maps) is preserved.
-	// This handles events not originally from the pool (e.g. pgoutput Begin/Commit).
-	if evt.OldValues == nil {
-		evt.OldValues = make(map[string]interface{}, defaultMapCapacity)
-	} else {
-		for k := range evt.OldValues {
-			delete(evt.OldValues, k)
-		}
+	// Do not allocate maps to pool events that were not acquired from the pool
+	// (e.g. pgoutput Begin/Commit markers allocated as &WALEvent{}).
+	if evt.OldValues == nil || evt.NewValues == nil {
+		return
 	}
-	if evt.NewValues == nil {
-		evt.NewValues = make(map[string]interface{}, defaultMapCapacity)
-	} else {
-		for k := range evt.NewValues {
-			delete(evt.NewValues, k)
-		}
-	}
+	clear(evt.OldValues)
+	clear(evt.NewValues)
 
 	walEventPool.Put(evt)
 }

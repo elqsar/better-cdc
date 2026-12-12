@@ -6,7 +6,7 @@ supported. This project does not implement other source or destination connector
 
 ## Local quickstart
 
-Requires Go 1.26.8+, Task, and Podman with `podman-compose` (set
+Requires Go 1.26.12+, Task, and Podman with `podman-compose` (set
 `COMPOSE="docker compose"` to use Docker instead). Integration tests need a
 Docker-compatible socket, such as Podman's.
 

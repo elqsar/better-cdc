@@ -1,6 +1,7 @@
 package publisher
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -97,5 +98,18 @@ func TestPublishAsyncMaxPending_DefaultsToFloor(t *testing.T) {
 
 	if got := p.publishAsyncMaxPending(); got != 256 {
 		t.Fatalf("expected publish async max pending %d, got %d", 256, got)
+	}
+}
+
+func TestPublishWithRetries_DoesNotSleepAfterFinalAttempt(t *testing.T) {
+	p := NewJetStreamPublisher(JetStreamOptions{}, zap.NewNop())
+	start := time.Now()
+	err := p.PublishWithRetries(context.Background(), "cdc.test", []byte("{}"), 0, "evt-1")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error from disconnected publisher")
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("PublishWithRetries slept %v after final failed attempt", elapsed)
 	}
 }

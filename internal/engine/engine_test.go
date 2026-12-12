@@ -428,12 +428,15 @@ func TestCalculateBackoff(t *testing.T) {
 		attempt  int
 		expected time.Duration
 	}{
-		{1, 1 * time.Second},  // 2^0 = 1s
-		{2, 2 * time.Second},  // 2^1 = 2s
-		{3, 4 * time.Second},  // 2^2 = 4s
-		{4, 8 * time.Second},  // 2^3 = 8s (max)
-		{5, 8 * time.Second},  // capped at max
-		{10, 8 * time.Second}, // capped at max
+		{1, 1 * time.Second},    // 2^0 = 1s
+		{2, 2 * time.Second},    // 2^1 = 2s
+		{3, 4 * time.Second},    // 2^2 = 4s
+		{4, 8 * time.Second},    // 2^3 = 8s (max)
+		{5, 8 * time.Second},    // capped at max
+		{10, 8 * time.Second},   // capped at max
+		{35, 8 * time.Second},   // previously overflowed int64
+		{64, 8 * time.Second},   // high retry count
+		{1000, 8 * time.Second}, // extreme retry count
 	}
 
 	for _, tt := range tests {
@@ -931,4 +934,49 @@ type notifyingPublisher struct {
 func (p *notifyingPublisher) PublishWithRetries(context.Context, string, []byte, int, string) error {
 	p.published <- struct{}{}
 	return nil
+}
+
+type cleanupTrackingParser struct {
+	cleaned atomic.Bool
+}
+
+func (p *cleanupTrackingParser) Parse(ctx context.Context, _ <-chan *parser.RawMessage) (<-chan *model.WALEvent, error) {
+	out := make(chan *model.WALEvent, 1)
+	go func() {
+		defer close(out)
+		defer func() {
+			time.Sleep(25 * time.Millisecond)
+			p.cleaned.Store(true)
+		}()
+		<-ctx.Done()
+	}()
+	return out, nil
+}
+
+func TestEngineRun_JoinsParserCleanupBeforeReturning(t *testing.T) {
+	p := &cleanupTrackingParser{}
+	e := NewEngine(Options{
+		Reader:        &mockErrorReader{},
+		Parser:        p,
+		Transformer:   &mockTransformer{},
+		Publisher:     &shutdownPublisher{},
+		Checkpointer:  checkpoint.NewManager(&mockStore{}, time.Hour, zap.NewNop()),
+		Database:      "db",
+		BatchSize:     10,
+		BatchTimeout:  time.Second,
+		FailurePolicy: FailurePolicyCrash,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+
+	if err := e.Run(ctx, model.WALPosition{}); err != nil {
+		t.Fatalf("Engine.Run returned error: %v", err)
+	}
+	if !p.cleaned.Load() {
+		t.Fatal("Engine.Run returned before parser cleanup completed")
+	}
 }

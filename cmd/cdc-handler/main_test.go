@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -77,5 +79,38 @@ func TestParseRedriveSkips(t *testing.T) {
 		if _, err := parseRedriveSkips(bad); err == nil {
 			t.Fatalf("accepted %v", bad)
 		}
+	}
+}
+
+func TestRunDLQ_ValidatesDLQConfigBeforeConnect(t *testing.T) {
+	cfg := config.DefaultConfig()
+	// Default policy is "crash", so main's Validate() skips DLQ checks.
+	// runDLQ must still enforce DLQ validation before attempting to connect.
+	cfg.DLQSubjectPrefix = "cdc.overlap"
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("expected crash config to pass base Validate, got %v", err)
+	}
+
+	var out bytes.Buffer
+	err := runDLQ(context.Background(), cfg, zap.NewNop(), []string{"list"}, &out)
+	if err == nil || !strings.Contains(err.Error(), "invalid DLQ configuration") {
+		t.Fatalf("expected invalid DLQ configuration error, got %v", err)
+	}
+}
+
+func TestLoadAndBuildPublisher_NoopWithEmptyNATSURL(t *testing.T) {
+	t.Setenv("NATS_URL", "")
+	t.Setenv("ALLOW_NOOP_PUBLISHER", "true")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	pub, err := buildPublisher(cfg, zap.NewNop())
+	if err != nil {
+		t.Fatalf("buildPublisher: %v", err)
+	}
+	if _, ok := pub.(*publisher.NoopPublisher); !ok {
+		t.Fatalf("expected *publisher.NoopPublisher, got %T", pub)
 	}
 }
